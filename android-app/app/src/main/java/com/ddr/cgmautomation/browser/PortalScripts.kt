@@ -31,6 +31,14 @@ object PortalScripts {
     fun clickAddNewButtonJs(skipManualHook: Boolean = true): String = """
         (function() {
             window.__cgmSkipManualHook = $skipManualHook;
+            var $ = window.jQuery;
+            var oldCancel = document.querySelector('.k-edit-form-container a.k-grid-cancel');
+            if (oldCancel) oldCancel.click();
+            var grid = $ ? $('.k-grid[data-role="grid"]').first().data('kendoGrid') : null;
+            if (grid) {
+                grid.addRow();
+                return JSON.stringify({ ok: true });
+            }
             var btn = document.querySelector('a.k-grid-add');
             if (!btn) return JSON.stringify({ ok: false, error: 'Add button not found' });
             btn.click();
@@ -41,8 +49,8 @@ object PortalScripts {
     fun keepSessionAliveJs(): String = """
         (function() {
             try {
-                if (document.querySelector('a[href*="DeviceMaster"], a[href*="Logout"], a[href*="LogOff"]')) {
-                    fetch('/DeviceMaster/ViewDeviceList', { method: 'HEAD', credentials: 'same-origin' }).catch(function(){});
+                if (document.querySelector('a[href*="DeviceMaster"], a[href*="VehicleMaster"], a[href*="Logout"], a[href*="LogOff"]')) {
+                    fetch('/DeviceMaster/ViewDeviceList', { method: 'GET', credentials: 'same-origin', cache: 'no-store' }).catch(function(){});
                 }
             } catch (e) {}
         })();
@@ -54,14 +62,18 @@ object PortalScripts {
             if (!$) return JSON.stringify({ ready: false });
             var modal = $('.k-edit-form-container');
             var el = $('#Device_Id');
+            var m = $('#ModelId').data('kendoDropDownList');
+            var t = $('#Type').data('kendoDropDownList');
+            var sp1 = $('#ServiceProviderId').data('kendoDropDownList');
+            var sp2 = $('#ServiceProviderId1').data('kendoDropDownList');
             var ready = modal.length > 0 && modal.is(':visible') &&
                 el.length > 0 && el.is(':visible') &&
                 $('#Iccid').length > 0 && $('#IPAddress').length > 0 &&
                 $('#DeviceSIMNumber').length > 0 && $('#DeviceSIMNumber1').length > 0 &&
-                !!$('#ModelId').data('kendoDropDownList') &&
-                !!$('#Type').data('kendoDropDownList') &&
-                !!$('#ServiceProviderId').data('kendoDropDownList') &&
-                !!$('#ServiceProviderId1').data('kendoDropDownList');
+                !!m && !!t && !!sp1 && !!sp2 &&
+                m.dataSource.data().length > 0 &&
+                sp1.dataSource.data().length > 0 &&
+                sp2.dataSource.data().length > 0;
             return JSON.stringify({ ready: ready });
         })();
     """.trimIndent()
@@ -117,6 +129,19 @@ object PortalScripts {
                     setDrop('#ServiceProviderId1', cfg.esim2ProviderValue);
 
                     var grid = $('.k-grid[data-role="grid"]').first().data('kendoGrid');
+                    var model = (grid && grid.editable && grid.editable.options) ? grid.editable.options.model : null;
+                    if (model && typeof model.set === 'function') {
+                        model.set('Device_Id', cfg.imei);
+                        model.set('Iccid', cfg.iccid);
+                        model.set('ModelId', Number(cfg.modelValue));
+                        model.set('Type', cfg.typeValue);
+                        model.set('SerialNo', '');
+                        model.set('IPAddress', cfg.imei);
+                        model.set('DeviceSIMNumber', cfg.esim1Number);
+                        model.set('ServiceProviderId', Number(cfg.esim1ProviderValue));
+                        model.set('DeviceSIMNumber1', cfg.esim2Number);
+                        model.set('ServiceProviderId1', Number(cfg.esim2ProviderValue));
+                    }
                     var valid = (grid && grid.editable && grid.editable.validatable)
                         ? grid.editable.validatable.validate() : true;
                     return JSON.stringify({
@@ -506,6 +531,19 @@ object PortalScripts {
 
                     var combo = $('#DeviceSrNo').data('kendoComboBox');
                     var grid = $('.k-grid[data-role="grid"]').first().data('kendoGrid');
+                    var model = (grid && grid.editable && grid.editable.options) ? grid.editable.options.model : null;
+                    if (model && typeof model.set === 'function') {
+                        model.set('Device_Id', cfg.imei);
+                        model.set('Iccid', cfg.iccid);
+                        model.set('ModelId', Number(cfg.modelValue));
+                        model.set('Type', cfg.typeValue);
+                        model.set('SerialNo', '');
+                        model.set('IPAddress', cfg.imei);
+                        model.set('DeviceSIMNumber', cfg.esim1Number);
+                        model.set('ServiceProviderId', Number(cfg.esim1ProviderValue));
+                        model.set('DeviceSIMNumber1', cfg.esim2Number);
+                        model.set('ServiceProviderId1', Number(cfg.esim2ProviderValue));
+                    }
                     var valid = (grid && grid.editable && grid.editable.validatable)
                         ? grid.editable.validatable.validate() : true;
 

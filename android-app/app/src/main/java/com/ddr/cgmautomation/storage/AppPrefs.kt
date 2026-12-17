@@ -18,6 +18,10 @@ class AppPrefs(context: Context) {
         get() = prefs.getBoolean("auto_submit", false)
         set(value) = prefs.edit().putBoolean("auto_submit", value).apply()
 
+    var githubToken: String
+        get() = prefs.getString("github_token", "") ?: ""
+        set(value) = prefs.edit().putString("github_token", value.trim()).apply()
+
     fun appendLog(kind: String, subject: String, status: String, detail: String) {
         val arr = getLogsArray()
         val time = SimpleDateFormat("dd/MM HH:mm:ss", Locale.US).format(Date())

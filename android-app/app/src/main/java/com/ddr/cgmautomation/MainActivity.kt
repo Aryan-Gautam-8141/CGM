@@ -3,6 +3,8 @@ package com.ddr.cgmautomation
 import android.annotation.SuppressLint
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -33,6 +35,8 @@ import com.ddr.cgmautomation.network.PcBridgeClient
 import com.ddr.cgmautomation.parser.GpsBullParser
 import com.ddr.cgmautomation.parser.RtoMapping
 import com.ddr.cgmautomation.storage.AppPrefs
+import com.ddr.cgmautomation.update.UpdateInfo
+import com.ddr.cgmautomation.update.UpdateManager
 import org.json.JSONObject
 import java.util.concurrent.Executors
 
@@ -67,13 +71,14 @@ class MainActivity : AppCompatActivity() {
     private var vehicleModalPrefilled: Boolean = false
     private var pendingVehiclePromptNote: String = ""
     private var stateStartMs: Long = 0L
+    private var submitModalClosedAtMs: Long = 0L
     private var lastJsAlert: String = ""
     private var activePollRunnable: Runnable? = null
     private val keepAliveRunnable = object : Runnable {
         override fun run() {
             binding.webView.evaluateJavascript(PortalScripts.keepSessionAliveJs(), null)
             CookieManager.getInstance().flush()
-            handler.postDelayed(this, 90_000L)
+            handler.postDelayed(this, 60_000L)
         }
     }
 
@@ -97,7 +102,7 @@ class MainActivity : AppCompatActivity() {
         setupUi()
         setupBackNavigation()
         refreshAuditLogs()
-        handler.postDelayed(keepAliveRunnable, 90_000L)
+        handler.postDelayed(keepAliveRunnable, 60_000L)
     }
 
     override fun onPause() {
@@ -164,14 +169,42 @@ class MainActivity : AppCompatActivity() {
                     .show()
                 return true
             }
+
+            override fun onJsConfirm(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
+                if (workflowState != WorkflowState.IDLE) {
+                    result?.confirm()
+                    return true
+                }
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("CGM Portal")
+                    .setMessage(message.orEmpty())
+                    .setPositiveButton("OK") { _, _ -> result?.confirm() }
+                    .setNegativeButton("Cancel") { _, _ -> result?.cancel() }
+                    .setOnCancelListener { result?.cancel() }
+                    .show()
+                return true
+            }
         }
 
         binding.webView.loadUrl(PortalScripts.BASE_URL)
     }
 
     private fun setupUi() {
+        val currentVersion = getAppVersionName()
+        binding.tvAppVersion.text = "App Updates (v$currentVersion)"
+        binding.etGithubToken.setText(prefs.githubToken)
         binding.switchAutoSubmit.isChecked = prefs.autoSubmit
         binding.etPcBridgeUrl.setText(prefs.pcBridgeUrl)
+
+        binding.toolbar.setOnMenuItemClickListener { item ->
+            if (item.itemId == R.id.action_check_updates) {
+                binding.bottomNav.selectedItemId = R.id.nav_settings
+                checkForUpdatesFromUi()
+                true
+            } else {
+                false
+            }
+        }
 
         binding.modeToggleGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (!isChecked) return@addOnButtonCheckedListener
@@ -248,6 +281,14 @@ class MainActivity : AppCompatActivity() {
         binding.btnClearLogs.setOnClickListener {
             prefs.clearLogs()
             refreshAuditLogs()
+        }
+
+        binding.btnCheckUpdates.setOnClickListener {
+            checkForUpdatesFromUi()
+        }
+
+        binding.btnOpenReleases.setOnClickListener {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(UpdateManager.GITHUB_RELEASES_WEB_URL)))
         }
 
         binding.bottomNav.setOnItemSelectedListener { item ->
@@ -524,6 +565,7 @@ class MainActivity : AppCompatActivity() {
         activePollRunnable?.let { handler.removeCallbacks(it) }
         workflowState = newState
         stateStartMs = System.currentTimeMillis()
+        submitModalClosedAtMs = 0L
         scheduleNextPoll(25L)
     }
 
@@ -612,6 +654,17 @@ class MainActivity : AppCompatActivity() {
                 }
                 evalJs(PortalScripts.checkModalStatusJs()) { json ->
                     if (!json.optBoolean("open", true)) {
+                        if (lastJsAlert.isEmpty()) {
+                            if (submitModalClosedAtMs == 0L) {
+                                submitModalClosedAtMs = System.currentTimeMillis()
+                                scheduleNextPoll(120L)
+                                return@evalJs
+                            }
+                            if (System.currentTimeMillis() - submitModalClosedAtMs < 200L) {
+                                scheduleNextPoll(80L)
+                                return@evalJs
+                            }
+                        }
                         val msg = lastJsAlert.ifEmpty { "Submitted" }
                         val finalStatus = if (msg.contains("already exists", ignoreCase = true)) "ALREADY_EXISTS" else "SUBMITTED"
                         onDeviceStepCompleted(finalStatus, msg)
@@ -708,10 +761,34 @@ class MainActivity : AppCompatActivity() {
             }
 
             WorkflowState.WAIT_VEHICLE_SUBMIT_RESULT -> {
+                if (lastJsAlert.contains("already", ignoreCase = true) ||
+                    lastJsAlert.contains("mapped", ignoreCase = true)
+                ) {
+                    val alertMsg = lastJsAlert
+                    evalJs(PortalScripts.clickCancelJs()) {
+                        onVehicleAlertFailure(alertMsg)
+                    }
+                    return
+                }
                 evalJs(PortalScripts.checkModalStatusJs()) { json ->
                     if (!json.optBoolean("open", true)) {
+                        if (lastJsAlert.isEmpty()) {
+                            if (submitModalClosedAtMs == 0L) {
+                                submitModalClosedAtMs = System.currentTimeMillis()
+                                scheduleNextPoll(120L)
+                                return@evalJs
+                            }
+                            if (System.currentTimeMillis() - submitModalClosedAtMs < 200L) {
+                                scheduleNextPoll(80L)
+                                return@evalJs
+                            }
+                        }
                         val msg = lastJsAlert.ifEmpty { "Submitted" }
-                        onVehicleStepCompleted("SUBMITTED", msg)
+                        if (msg.contains("already", ignoreCase = true) || msg.contains("mapped", ignoreCase = true)) {
+                            onVehicleAlertFailure(msg)
+                        } else {
+                            onVehicleStepCompleted("SUBMITTED", msg)
+                        }
                     } else {
                         val errs = json.optJSONArray("errors")
                         if (errs != null && errs.length() > 0 && elapsed > 800L) {
@@ -868,6 +945,19 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun onVehicleAlertFailure(alertMsg: String) {
+        activePollRunnable?.let { handler.removeCallbacks(it) }
+        binding.reviewActionBar.visibility = View.GONE
+        workflowState = WorkflowState.IDLE
+
+        val v = currentVehicle ?: return
+        prefs.appendLog("PHONE VEHICLE", "${v.vehicleReg} (${v.imei})", "ALREADY_REGISTERED", alertMsg)
+        refreshAuditLogs()
+        setLastStatus("Vehicle ${v.vehicleReg}: $alertMsg")
+        updateBrowserStatus("Vehicle warning: $alertMsg")
+        showErrorDialog("Vehicle Already Registered", alertMsg)
+    }
+
     private fun onVehicleStepCompleted(status: String, note: String) {
         activePollRunnable?.let { handler.removeCallbacks(it) }
         binding.reviewActionBar.visibility = View.GONE
@@ -880,6 +970,74 @@ class MainActivity : AppCompatActivity() {
         updateBrowserStatus("Vehicle ${v.vehicleReg} saved!")
         Toast.makeText(this, "Vehicle ${v.vehicleReg} saved!", Toast.LENGTH_LONG).show()
         runNextPhoneDevice()
+    }
+
+    private fun getAppVersionName(): String {
+        return runCatching {
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.5.0"
+        }.getOrDefault("1.5.0")
+    }
+
+    private fun checkForUpdatesFromUi() {
+        val token = binding.etGithubToken.text?.toString().orEmpty().trim()
+        prefs.githubToken = token
+        val bridgeUrl = binding.etPcBridgeUrl.text?.toString().orEmpty().trim()
+        prefs.pcBridgeUrl = bridgeUrl
+        val currentVersion = getAppVersionName()
+
+        binding.btnCheckUpdates.isEnabled = false
+        binding.tvUpdateStatus.text = "Checking for updates..."
+
+        ioExecutor.execute {
+            val info = UpdateManager.checkForUpdates(currentVersion, bridgeUrl, token)
+            runOnUiThread {
+                binding.btnCheckUpdates.isEnabled = true
+                binding.tvUpdateStatus.text = info.message
+                when (info.status) {
+                    UpdateInfo.Status.UPDATE_AVAILABLE -> showUpdateAvailableDialog(info, token)
+                    UpdateInfo.Status.UP_TO_DATE ->
+                        Toast.makeText(this, info.message, Toast.LENGTH_SHORT).show()
+                    UpdateInfo.Status.MANUAL_BROWSER_NEEDED -> {
+                        AlertDialog.Builder(this)
+                            .setTitle("Check for Updates")
+                            .setMessage(info.message)
+                            .setPositiveButton("Open GitHub Releases") { _, _ ->
+                                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(UpdateManager.GITHUB_RELEASES_WEB_URL)))
+                            }
+                            .setNegativeButton("Close", null)
+                            .show()
+                    }
+                    UpdateInfo.Status.ERROR ->
+                        showErrorDialog("Update Check Failed", info.message)
+                }
+            }
+        }
+    }
+
+    private fun showUpdateAvailableDialog(info: UpdateInfo, token: String) {
+        val msg = "New version v${info.latestVersion} found via ${info.source} (installed: v${info.currentVersion}).\n\n${info.releaseNotes}".trim()
+        AlertDialog.Builder(this)
+            .setTitle("Update Available")
+            .setMessage(msg)
+            .setPositiveButton("Download & Install") { _, _ ->
+                binding.tvUpdateStatus.text = "Downloading v${info.latestVersion}..."
+                binding.btnCheckUpdates.isEnabled = false
+                ioExecutor.execute {
+                    val dl = runCatching { UpdateManager.downloadApkFile(this, info.downloadUrl, token) }
+                    runOnUiThread {
+                        binding.btnCheckUpdates.isEnabled = true
+                        dl.onSuccess { file ->
+                            binding.tvUpdateStatus.text = "Downloaded v${info.latestVersion}. Launching installer..."
+                            UpdateManager.launchApkInstaller(this, file)
+                        }.onFailure { err ->
+                            binding.tvUpdateStatus.text = "Download failed: ${err.message}"
+                            showErrorDialog("Download Failed", err.message ?: "Unable to download APK")
+                        }
+                    }
+                }
+            }
+            .setNegativeButton("Later", null)
+            .show()
     }
 
     private fun evalJs(script: String, onResult: (JSONObject) -> Unit) {

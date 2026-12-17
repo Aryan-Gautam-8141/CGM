@@ -1,6 +1,8 @@
 "use strict";
 
 const http = require("http");
+const fs = require("fs");
+const path = require("path");
 const os = require("os");
 const { parseDevices, buildVehicleEntry } = require("./parser");
 const {
@@ -209,6 +211,39 @@ const server = http.createServer(async (req, res) => {
   try {
     if (req.method === "GET" && urlPath === "/health") {
       return sendJson(res, 200, { ok: true, service: "cgm-pc-bridge", busy, currentJob });
+    }
+
+    if (req.method === "GET" && urlPath === "/api/version") {
+      const apkDir = path.join(__dirname, "apk");
+      const files = fs.existsSync(apkDir)
+        ? fs.readdirSync(apkDir).filter((f) => f.toLowerCase().endsWith(".apk")).sort()
+        : [];
+      const latestFile = files.length > 0 ? files[files.length - 1] : "";
+      const verMatch = latestFile.match(/v?(\d+\.\d+\.\d+)/i);
+      return sendJson(res, 200, {
+        ok: true,
+        version: verMatch ? verMatch[1] : "0.0.0",
+        fileName: latestFile,
+        downloadPath: latestFile ? "/api/apk" : "",
+      });
+    }
+
+    if (req.method === "GET" && urlPath === "/api/apk") {
+      const apkDir = path.join(__dirname, "apk");
+      const files = fs.existsSync(apkDir)
+        ? fs.readdirSync(apkDir).filter((f) => f.toLowerCase().endsWith(".apk")).sort()
+        : [];
+      if (files.length === 0) {
+        return sendJson(res, 404, { ok: false, message: "No APK built in apk/ folder" });
+      }
+      const apkPath = path.join(apkDir, files[files.length - 1]);
+      const stat = fs.statSync(apkPath);
+      res.writeHead(200, {
+        "Content-Type": "application/vnd.android.package-archive",
+        "Content-Length": stat.size,
+        "Content-Disposition": `attachment; filename="${files[files.length - 1]}"`,
+      });
+      return fs.createReadStream(apkPath).pipe(res);
     }
 
     if (req.method === "GET" && urlPath === "/api/status") {

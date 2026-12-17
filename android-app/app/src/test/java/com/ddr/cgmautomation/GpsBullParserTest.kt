@@ -2,7 +2,9 @@ package com.ddr.cgmautomation
 
 import com.ddr.cgmautomation.parser.GpsBullParser
 import com.ddr.cgmautomation.parser.RtoMapping
+import com.ddr.cgmautomation.update.UpdateManager
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertThrows
 import org.junit.Test
 import java.io.File
@@ -98,5 +100,12 @@ class GpsBullParserTest {
         assertThrows(IllegalArgumentException::class.java) {
             GpsBullParser.parseDeviceBlock(bad)
         }
+    }
+
+    @Test
+    fun comparesSemanticVersionsForUpdates() {
+        assertTrue(UpdateManager.compareVersions("1.5.0", "1.4.0") > 0)
+        assertTrue(UpdateManager.compareVersions("v1.5.0", "1.5.0") == 0)
+        assertTrue(UpdateManager.compareVersions("1.4.2", "1.5.0") < 0)
     }
 }
