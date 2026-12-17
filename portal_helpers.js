@@ -158,6 +158,19 @@ async function fillAndVerifyDeviceModal(page, device) {
     setDrop("#ServiceProviderId1", cfg.esim2ProviderValue, cfg.esim2ProviderName);
 
     const grid = $(".k-grid[data-role='grid']").first().data("kendoGrid");
+    const model = grid && grid.editable && grid.editable.options ? grid.editable.options.model : null;
+    if (model && typeof model.set === "function") {
+      model.set("Device_Id", cfg.imei);
+      model.set("Iccid", cfg.iccid);
+      model.set("ModelId", Number(cfg.modelValue));
+      model.set("Type", cfg.typeValue);
+      model.set("SerialNo", "");
+      model.set("IPAddress", cfg.imei);
+      model.set("DeviceSIMNumber", cfg.esim1Number);
+      model.set("ServiceProviderId", Number(cfg.esim1ProviderValue));
+      model.set("DeviceSIMNumber1", cfg.esim2Number);
+      model.set("ServiceProviderId1", Number(cfg.esim2ProviderValue));
+    }
     const isValid = grid && grid.editable && grid.editable.validatable ? grid.editable.validatable.validate() : true;
     const errors = [];
     $(".k-edit-form-container .field-validation-error, .k-edit-form-container .k-tooltip-validation").each((_, el) => {
@@ -255,18 +268,33 @@ async function openVehicleModalAndPrefill(page, imei, cfg) {
     setDrop("#Fule_type_id", p.fuelTypeValue, p.fuelTypeName);
     setDrop("#ServiceTypeId", p.serviceTypeValue, p.serviceTypeName);
 
-    const setDate = (sel, parts, expected) => {
+    $("#InstallDate, #WarrantyEndDate").removeAttr("data-val-date");
+    const setDate = (sel, dt, expected) => {
       const picker = $(sel).data("kendoDatePicker");
       if (!picker) throw new Error(`Missing datepicker ${sel}`);
-      picker.value(new Date(parts.year, parts.month - 1, parts.day));
+      picker.value(dt);
       picker.trigger("change");
       $(sel).trigger("change").trigger("blur");
       if (String($(sel).val() ?? "").trim() !== expected) {
         throw new Error(`Date mismatch on ${sel}: ${$(sel).val()}`);
       }
     };
-    setDate("#InstallDate", p.installParts, p.installDate);
-    setDate("#WarrantyEndDate", p.warrantyParts, p.warrantyEndDate);
+    const installDt = new Date(p.installParts.year, p.installParts.month - 1, p.installParts.day);
+    const warrantyDt = new Date(p.warrantyParts.year, p.warrantyParts.month - 1, p.warrantyParts.day);
+    setDate("#InstallDate", installDt, p.installDate);
+    setDate("#WarrantyEndDate", warrantyDt, p.warrantyEndDate);
+
+    const grid = $(".k-grid[data-role='grid']").first().data("kendoGrid");
+    const model = grid && grid.editable && grid.editable.options ? grid.editable.options.model : null;
+    if (model && typeof model.set === "function") {
+      model.set("DeviceSrNo", Number(devMatch.val));
+      model.set("BusTypeID", Number(p.vehicleTypeValue));
+      model.set("MakerId", Number(p.makerValue));
+      model.set("Fule_type_id", Number(p.fuelTypeValue));
+      model.set("InstallDate", installDt);
+      model.set("WarrantyEndDate", warrantyDt);
+      model.set("ServiceTypeId", Number(p.serviceTypeValue));
+    }
 
     return { ok: true, devVal: devMatch.val };
   }, { imei, ...cfg });
@@ -319,8 +347,22 @@ async function finishAndVerifyVehicleModal(page, vehicle, devVal) {
     $("#DepotId").trigger("change");
     const districtText = $("#DepotId").closest(".k-dropdown").find(".k-input").text().trim();
 
+    $("#InstallDate, #WarrantyEndDate").removeAttr("data-val-date");
+    const svc = $("#ServiceTypeId").data("kendoDropDownList");
+    if (svc) {
+      svc.value(String(cfg.serviceTypeValue));
+      svc.trigger("change");
+      $("#ServiceTypeId").trigger("change");
+    }
+
     const combo = $("#DeviceSrNo").data("kendoComboBox");
     const grid = $(".k-grid[data-role='grid']").first().data("kendoGrid");
+    const model = grid && grid.editable && grid.editable.options ? grid.editable.options.model : null;
+    if (model && typeof model.set === "function") {
+      model.set("VehicleRegNo", cfg.vehicleReg);
+      model.set("DepotId", Number(matchedDepot.val));
+      model.set("ServiceTypeId", Number(cfg.serviceTypeValue));
+    }
     const isValid = grid && grid.editable && grid.editable.validatable ? grid.editable.validatable.validate() : true;
     const errors = [];
     $(".k-edit-form-container .field-validation-error, .k-edit-form-container .k-tooltip-validation").each((_, el) => {
@@ -363,6 +405,37 @@ async function submitOpenModal(page) {
   page.on("dialog", dialogHandler);
 
   try {
+    await page.evaluate(() => {
+      const $ = window.jQuery;
+      $("#InstallDate, #WarrantyEndDate").removeAttr("data-val-date");
+      $(".k-edit-form-container a.k-grid-update").prop("disabled", false).removeClass("k-state-disabled");
+      const grid = $(".k-grid[data-role='grid']").first().data("kendoGrid");
+      window.__cgmSubmitState = { done: false, dataCode: null, errors: null, httpError: null };
+      if (grid && grid.dataSource) {
+        grid.dataSource.one("requestEnd", (e) => {
+          if (e.type === "create" || e.type === "update") {
+            const resp = e.response || {};
+            const code = resp.Data && resp.Data.length ? resp.Data[0] : null;
+            window.__cgmSubmitState = {
+              done: true,
+              dataCode: code !== null && code !== undefined ? String(code) : null,
+              errors: resp.Errors ? JSON.stringify(resp.Errors) : null,
+              httpError: null,
+            };
+          }
+        });
+        grid.dataSource.one("error", (e) => {
+          const xhr = (e && e.xhr) || {};
+          window.__cgmSubmitState = {
+            done: true,
+            dataCode: null,
+            errors: null,
+            httpError: `HTTP ${xhr.status || "error"} ${e.errorThrown || ""}`,
+          };
+        });
+      }
+    });
+
     await page.locator(".k-edit-form-container a.k-grid-update").click();
 
     const modal = page.locator(".k-edit-form-container");
@@ -370,6 +443,9 @@ async function submitOpenModal(page) {
       .waitFor({ state: "detached", timeout: 20000 })
       .then(() => true)
       .catch(() => false);
+
+    await page.waitForTimeout(150);
+    const submitState = await page.evaluate(() => window.__cgmSubmitState || null).catch(() => null);
 
     if (!closed) {
       const serverErrors = await page.evaluate(() => {
@@ -384,8 +460,33 @@ async function submitOpenModal(page) {
         return msgs;
       });
       throw new Error(
-        `Submit did not close modal. Alert="${alertMessage}", Errors=${JSON.stringify(serverErrors)}`
+        `Submit did not close modal. Alert="${alertMessage}", State=${JSON.stringify(submitState)}, Errors=${JSON.stringify(serverErrors)}`
       );
+    }
+
+    const code = submitState?.dataCode;
+    const isDevicePage = page.url().toLowerCase().includes("/devicemaster/");
+    if (submitState?.httpError || (submitState?.errors && submitState.errors !== "null")) {
+      throw new Error(`Server error: ${submitState.httpError || submitState.errors}`);
+    }
+    if (isDevicePage) {
+      if (code === "2" || /device already exists/i.test(alertMessage)) {
+        const err = new Error(alertMessage || "Device already exists.");
+        err.code = "ALREADY_EXISTS";
+        throw err;
+      }
+      if (code === "5" || code === "3" || code === "0" || /sim no|could not|try again/i.test(alertMessage)) {
+        throw new Error(alertMessage || `Device submission failed (code ${code})`);
+      }
+    } else {
+      if (code === "2" || code === "4" || /already|mapped|used/i.test(alertMessage)) {
+        const err = new Error(alertMessage || "Vehicle/Device already registered.");
+        err.code = "ALREADY_REGISTERED";
+        throw err;
+      }
+      if (code === "5" || code === "3" || code === "0" || /wrong|reason|try after/i.test(alertMessage)) {
+        throw new Error(alertMessage || `Vehicle submission failed (code ${code})`);
+      }
     }
 
     return alertMessage || "Submitted";

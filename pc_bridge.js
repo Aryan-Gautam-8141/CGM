@@ -96,7 +96,7 @@ async function runDeviceStep(device, autoSubmit) {
   } catch (err) {
     const msg = err.message || "Unknown error";
     await cancelOpenModal(page);
-    if (/already exists/i.test(msg)) {
+    if (err.code === "ALREADY_EXISTS" || /device already exists/i.test(msg)) {
       logDeviceCsv(device, "ALREADY_EXISTS", msg);
       return {
         ok: true,

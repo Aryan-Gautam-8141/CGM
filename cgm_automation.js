@@ -121,7 +121,7 @@ async function processDeviceAndVehicleBatch(page, rl, devices, autoSubmit) {
       }
     } catch (err) {
       const msg = err.message || "";
-      if (/already exists/i.test(msg)) {
+      if (err.code === "ALREADY_EXISTS" || /device already exists/i.test(msg)) {
         console.warn(`  [DEVICE ALREADY EXISTS] ${device.imei} — proceeding to Vehicle Master.`);
         logDeviceCsv(device, "ALREADY_EXISTS", msg);
         deviceReadyForVehicle = true;

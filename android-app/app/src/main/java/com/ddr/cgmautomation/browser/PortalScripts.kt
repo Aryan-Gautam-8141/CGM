@@ -144,15 +144,22 @@ object PortalScripts {
                     }
                     var valid = (grid && grid.editable && grid.editable.validatable)
                         ? grid.editable.validatable.validate() : true;
+                    var errs = [];
+                    $('.k-edit-form-container .field-validation-error, .k-edit-form-container .k-tooltip-validation').each(function(_, el) {
+                        var t = $(el).text().trim();
+                        if (t) errs.push(t);
+                    });
+                    var ok = !!valid && errs.length === 0 && $('#Device_Id').val() === cfg.imei &&
+                        $('#Iccid').val() === cfg.iccid &&
+                        $('#IPAddress').val() === cfg.imei &&
+                        $('#DeviceSIMNumber').val() === cfg.esim1Number &&
+                        $('#DeviceSIMNumber1').val() === cfg.esim2Number &&
+                        String($('#ServiceProviderId').data('kendoDropDownList').value()) === cfg.esim1ProviderValue &&
+                        String($('#ServiceProviderId1').data('kendoDropDownList').value()) === cfg.esim2ProviderValue;
                     return JSON.stringify({
-                        ok: !!valid && $('#Device_Id').val() === cfg.imei &&
-                            $('#Iccid').val() === cfg.iccid &&
-                            $('#IPAddress').val() === cfg.imei &&
-                            $('#DeviceSIMNumber').val() === cfg.esim1Number &&
-                            $('#DeviceSIMNumber1').val() === cfg.esim2Number &&
-                            String($('#ServiceProviderId').data('kendoDropDownList').value()) === cfg.esim1ProviderValue &&
-                            String($('#ServiceProviderId1').data('kendoDropDownList').value()) === cfg.esim2ProviderValue,
-                        valid: valid
+                        ok: ok,
+                        valid: valid,
+                        error: ok ? '' : (errs.join('; ') || 'Device validation failed')
                     });
                 } catch (e) {
                     return JSON.stringify({ ok: false, error: e.message || String(e) });
@@ -296,18 +303,21 @@ object PortalScripts {
                     }
                     setDrop('#DepotId', matchedDepot.val);
 
-                    function setDate(sel, y, m, d, expectedStr) {
+                    $('#InstallDate, #WarrantyEndDate').removeAttr('data-val-date');
+                    function setDate(sel, dt, expectedStr) {
                         var picker = $(sel).data('kendoDatePicker');
                         if (!picker) throw new Error('Missing datepicker ' + sel);
-                        picker.value(new Date(y, m - 1, d));
+                        picker.value(dt);
                         picker.trigger('change');
                         $(sel).trigger('change').trigger('blur');
                         if (String($(sel).val() || '').trim() !== expectedStr) {
                             throw new Error('Date mismatch on ' + sel + ': ' + $(sel).val());
                         }
                     }
-                    setDate('#InstallDate', cfg.installYear, cfg.installMonth, cfg.installDay, cfg.installDate);
-                    setDate('#WarrantyEndDate', cfg.warrantyYear, cfg.warrantyMonth, cfg.warrantyDay, cfg.warrantyEndDate);
+                    var installDt = new Date(cfg.installYear, cfg.installMonth - 1, cfg.installDay);
+                    var warrantyDt = new Date(cfg.warrantyYear, cfg.warrantyMonth - 1, cfg.warrantyDay);
+                    setDate('#InstallDate', installDt, cfg.installDate);
+                    setDate('#WarrantyEndDate', warrantyDt, cfg.warrantyEndDate);
 
                     var grid = $('.k-grid[data-role="grid"]').first().data('kendoGrid');
                     var model = (grid && grid.editable && grid.editable.options) ? grid.editable.options.model : null;
@@ -318,16 +328,25 @@ object PortalScripts {
                         model.set('MakerId', Number(cfg.makerValue));
                         model.set('Fule_type_id', Number(cfg.fuelTypeValue));
                         model.set('DepotId', Number(matchedDepot.val));
+                        model.set('InstallDate', installDt);
+                        model.set('WarrantyEndDate', warrantyDt);
                         model.set('ServiceTypeId', Number(cfg.serviceTypeValue));
                     }
                     var valid = (grid && grid.editable && grid.editable.validatable)
                         ? grid.editable.validatable.validate() : true;
+                    var errs = [];
+                    $('.k-edit-form-container .field-validation-error, .k-edit-form-container .k-tooltip-validation').each(function(_, el) {
+                        var t = $(el).text().trim();
+                        if (t) errs.push(t);
+                    });
+                    var ok = !!valid && errs.length === 0 && $('#VehicleRegNo').val() === cfg.vehicleReg &&
+                        String(combo.value()) === foundVal;
 
                     return JSON.stringify({
-                        ok: !!valid && $('#VehicleRegNo').val() === cfg.vehicleReg &&
-                            String(combo.value()) === foundVal,
+                        ok: ok,
                         district: matchedDepot.text,
-                        valid: valid
+                        valid: valid,
+                        error: ok ? '' : (errs.join('; ') || 'Vehicle validation failed')
                     });
                 } catch (e) {
                     return JSON.stringify({ ok: false, error: e.message || String(e) });
@@ -474,6 +493,22 @@ object PortalScripts {
                     setDrop('#MakerId', '46');
                     setDrop('#Fule_type_id', '8');
                     setDrop('#ServiceTypeId', '1');
+                    $('#InstallDate, #WarrantyEndDate').removeAttr('data-val-date');
+                    function setDate(sel, dt, expectedStr) {
+                        var picker = $(sel).data('kendoDatePicker');
+                        if (!picker) throw new Error('Missing datepicker ' + sel);
+                        picker.value(dt);
+                        picker.trigger('change');
+                        $(sel).trigger('change').trigger('blur');
+                        if (String($(sel).val() || '').trim() !== expectedStr) {
+                            throw new Error('Date mismatch on ' + sel + ': ' + $(sel).val());
+                        }
+                    }
+                    var installDt = new Date(cfg.installYear, cfg.installMonth - 1, cfg.installDay);
+                    var warrantyDt = new Date(cfg.warrantyYear, cfg.warrantyMonth - 1, cfg.warrantyDay);
+                    setDate('#InstallDate', installDt, cfg.installDate);
+                    setDate('#WarrantyEndDate', warrantyDt, cfg.warrantyEndDate);
+
                     var grid = $('.k-grid[data-role="grid"]').first().data('kendoGrid');
                     var model = (grid && grid.editable && grid.editable.options) ? grid.editable.options.model : null;
                     if (model && typeof model.set === 'function') {
@@ -481,21 +516,10 @@ object PortalScripts {
                         model.set('BusTypeID', 36);
                         model.set('MakerId', 46);
                         model.set('Fule_type_id', 8);
+                        model.set('InstallDate', installDt);
+                        model.set('WarrantyEndDate', warrantyDt);
                         model.set('ServiceTypeId', 1);
                     }
-
-                    function setDate(sel, y, m, d, expectedStr) {
-                        var picker = $(sel).data('kendoDatePicker');
-                        if (!picker) throw new Error('Missing datepicker ' + sel);
-                        picker.value(new Date(y, m - 1, d));
-                        picker.trigger('change');
-                        $(sel).trigger('change').trigger('blur');
-                        if (String($(sel).val() || '').trim() !== expectedStr) {
-                            throw new Error('Date mismatch on ' + sel + ': ' + $(sel).val());
-                        }
-                    }
-                    setDate('#InstallDate', cfg.installYear, cfg.installMonth, cfg.installDay, cfg.installDate);
-                    setDate('#WarrantyEndDate', cfg.warrantyYear, cfg.warrantyMonth, cfg.warrantyDay, cfg.warrantyEndDate);
 
                     return JSON.stringify({ ok: true });
                 } catch (e) {
@@ -558,6 +582,14 @@ object PortalScripts {
                     depot.trigger('change');
                     $('#DepotId').trigger('change');
 
+                    $('#InstallDate, #WarrantyEndDate').removeAttr('data-val-date');
+                    var svcDd = $('#ServiceTypeId').data('kendoDropDownList');
+                    if (svcDd) {
+                        svcDd.value('1');
+                        svcDd.trigger('change');
+                        $('#ServiceTypeId').trigger('change');
+                    }
+
                     var grid = $('.k-grid[data-role="grid"]').first().data('kendoGrid');
                     var model = (grid && grid.editable && grid.editable.options) ? grid.editable.options.model : null;
                     if (model && typeof model.set === 'function') {
@@ -567,12 +599,19 @@ object PortalScripts {
                     }
                     var valid = (grid && grid.editable && grid.editable.validatable)
                         ? grid.editable.validatable.validate() : true;
+                    var errs = [];
+                    $('.k-edit-form-container .field-validation-error, .k-edit-form-container .k-tooltip-validation').each(function(_, el) {
+                        var t = $(el).text().trim();
+                        if (t) errs.push(t);
+                    });
+                    var ok = !!valid && errs.length === 0 && $('#VehicleRegNo').val() === cfg.vehicleReg &&
+                        combo && combo.text().trim() === cfg.imei && String(combo.value()).length > 0;
 
                     return JSON.stringify({
-                        ok: !!valid && $('#VehicleRegNo').val() === cfg.vehicleReg &&
-                            combo && combo.text().trim() === cfg.imei && String(combo.value()).length > 0,
+                        ok: ok,
                         district: matchedDepot.text,
-                        valid: valid
+                        valid: valid,
+                        error: ok ? '' : (errs.join('; ') || 'Vehicle validation failed')
                     });
                 } catch (e) {
                     return JSON.stringify({ ok: false, error: e.message || String(e) });
@@ -584,8 +623,49 @@ object PortalScripts {
     fun clickSubmitJs(): String = """
         (function() {
             window.__cgmSkipManualHook = false;
+            var $ = window.jQuery;
             var btn = document.querySelector('.k-edit-form-container a.k-grid-update');
             if (!btn) return JSON.stringify({ ok: false, error: 'Submit button not found' });
+            if ($) {
+                $('#InstallDate, #WarrantyEndDate').removeAttr('data-val-date');
+                $('.k-edit-form-container a.k-grid-update').prop('disabled', false).removeClass('k-state-disabled');
+            }
+            var grid = $ ? $('.k-grid[data-role="grid"]').first().data('kendoGrid') : null;
+            if (grid && grid.editable && grid.editable.validatable && !grid.editable.validatable.validate()) {
+                var errs = [];
+                $('.k-edit-form-container .field-validation-error, .k-edit-form-container .k-tooltip-validation').each(function(_, el) {
+                    var t = $(el).text().trim();
+                    if (t) errs.push(t);
+                });
+                return JSON.stringify({ ok: false, validationFailed: true, error: errs.join('; ') || 'Validation failed' });
+            }
+            window.__cgmSubmitState = { done: false, dataCode: null, errors: null, httpError: null, sessionExpired: false };
+            if (grid && grid.dataSource) {
+                grid.dataSource.one('requestEnd', function(e) {
+                    if (e.type === 'create' || e.type === 'update') {
+                        var resp = e.response || {};
+                        var code = (resp.Data && resp.Data.length) ? resp.Data[0] : null;
+                        window.__cgmSubmitState = {
+                            done: true,
+                            dataCode: code !== null && code !== undefined ? String(code) : null,
+                            errors: resp.Errors ? JSON.stringify(resp.Errors) : null,
+                            httpError: null,
+                            sessionExpired: false
+                        };
+                    }
+                });
+                grid.dataSource.one('error', function(e) {
+                    var xhr = e && e.xhr ? e.xhr : {};
+                    var txt = xhr.responseText || '';
+                    window.__cgmSubmitState = {
+                        done: true,
+                        dataCode: null,
+                        errors: null,
+                        httpError: 'HTTP ' + (xhr.status || 'error') + ' ' + (e.errorThrown || ''),
+                        sessionExpired: txt.indexOf('CaptchaInputText') >= 0 || xhr.status === 401 || xhr.status === 403
+                    };
+                });
+            }
             btn.click();
             return JSON.stringify({ ok: true });
         })();
@@ -603,17 +683,20 @@ object PortalScripts {
     fun checkModalStatusJs(): String = """
         (function() {
             var modal = document.querySelector('.k-edit-form-container');
-            if (!modal) return JSON.stringify({ open: false, errors: [] });
             var $ = window.jQuery;
             var errs = [];
-            if ($) {
+            if (modal && $) {
                 $('.k-edit-form-container .validation-summary-errors li, .k-edit-form-container .field-validation-error, .k-edit-form-container .k-tooltip-validation')
                     .each(function(_, el) {
                         var t = $(el).text().trim();
                         if (t) errs.push(t);
                     });
             }
-            return JSON.stringify({ open: true, errors: errs });
+            return JSON.stringify({
+                open: !!modal,
+                errors: errs,
+                submitState: window.__cgmSubmitState || null
+            });
         })();
     """.trimIndent()
 }

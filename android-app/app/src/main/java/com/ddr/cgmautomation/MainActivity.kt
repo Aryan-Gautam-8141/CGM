@@ -721,7 +721,18 @@ class MainActivity : AppCompatActivity() {
                 // Detect if user manually tapped Submit or Cancel directly inside the WebView
                 evalJs(PortalScripts.checkModalStatusJs()) { json ->
                     if (!json.optBoolean("open", true)) {
-                        onDeviceStepCompleted("SUBMITTED", "Submitted from browser")
+                        val msg = lastJsAlert.ifEmpty { "Submitted from browser" }
+                        when {
+                            msg.contains("sim no", ignoreCase = true) ||
+                                msg.contains("could not", ignoreCase = true) ||
+                                msg.contains("try again", ignoreCase = true) -> {
+                                onDeviceSubmitError(msg)
+                            }
+                            msg.contains("already exists", ignoreCase = true) -> {
+                                onDeviceStepCompleted("ALREADY_EXISTS", msg)
+                            }
+                            else -> onDeviceStepCompleted("SUBMITTED", msg)
+                        }
                     } else {
                         scheduleNextPoll(250L)
                     }
@@ -729,14 +740,47 @@ class MainActivity : AppCompatActivity() {
             }
 
             WorkflowState.WAIT_DEVICE_SUBMIT_RESULT -> {
-                if (lastJsAlert.contains("already exists", ignoreCase = true)) {
-                    val alertMsg = lastJsAlert
-                    evalJs(PortalScripts.clickCancelJs()) {
-                        onDeviceStepCompleted("ALREADY_EXISTS", alertMsg)
-                    }
-                    return
-                }
                 evalJs(PortalScripts.checkModalStatusJs()) { json ->
+                    val submitState = json.optJSONObject("submitState")
+                    val dataCode = submitState?.optString("dataCode", "") ?: ""
+                    val serverErr = submitState?.optString("errors", "") ?: ""
+                    val httpErr = submitState?.optString("httpError", "") ?: ""
+                    val sessionExpired = submitState?.optBoolean("sessionExpired", false) == true
+
+                    if (sessionExpired) {
+                        updateBrowserStatus("Session expired — please log in & solve CAPTCHA.")
+                        binding.webView.loadUrl(PortalScripts.BASE_URL)
+                        enterState(WorkflowState.WAIT_LOGIN_FOR_DEVICE)
+                        return@evalJs
+                    }
+                    if (httpErr.isNotEmpty() || (serverErr.isNotEmpty() && serverErr != "null")) {
+                        onDeviceSubmitError("Server error: ${httpErr.ifEmpty { serverErr }}")
+                        return@evalJs
+                    }
+
+                    val alertLower = lastJsAlert.lowercase()
+                    if (dataCode == "5" || alertLower.contains("sim no")) {
+                        val msg = lastJsAlert.ifEmpty { "Device SIM no already exists." }
+                        evalJs(PortalScripts.clickCancelJs()) { onDeviceSubmitError(msg) }
+                        return@evalJs
+                    }
+                    if (dataCode == "3" || dataCode == "0" || alertLower.contains("could not") || alertLower.contains("try again")) {
+                        val msg = lastJsAlert.ifEmpty { "Device could not be inserted." }
+                        evalJs(PortalScripts.clickCancelJs()) { onDeviceSubmitError(msg) }
+                        return@evalJs
+                    }
+                    if (dataCode == "2" || alertLower.contains("already exists")) {
+                        val alertMsg = lastJsAlert.ifEmpty { "Device already exists." }
+                        evalJs(PortalScripts.clickCancelJs()) {
+                            onDeviceStepCompleted("ALREADY_EXISTS", alertMsg)
+                        }
+                        return@evalJs
+                    }
+                    if (dataCode == "1") {
+                        onDeviceStepCompleted("SUBMITTED", lastJsAlert.ifEmpty { "Device inserted successfully." })
+                        return@evalJs
+                    }
+
                     if (!json.optBoolean("open", true)) {
                         if (lastJsAlert.isEmpty()) {
                             if (submitModalClosedAtMs == 0L) {
@@ -744,14 +788,19 @@ class MainActivity : AppCompatActivity() {
                                 scheduleNextPoll(120L)
                                 return@evalJs
                             }
-                            if (System.currentTimeMillis() - submitModalClosedAtMs < 200L) {
+                            if (System.currentTimeMillis() - submitModalClosedAtMs < 250L) {
                                 scheduleNextPoll(80L)
                                 return@evalJs
                             }
                         }
                         val msg = lastJsAlert.ifEmpty { "Submitted" }
-                        val finalStatus = if (msg.contains("already exists", ignoreCase = true)) "ALREADY_EXISTS" else "SUBMITTED"
-                        onDeviceStepCompleted(finalStatus, msg)
+                        when {
+                            msg.contains("sim no", ignoreCase = true) ||
+                                msg.contains("could not", ignoreCase = true) ||
+                                msg.contains("try again", ignoreCase = true) -> onDeviceSubmitError(msg)
+                            msg.contains("already exists", ignoreCase = true) -> onDeviceStepCompleted("ALREADY_EXISTS", msg)
+                            else -> onDeviceStepCompleted("SUBMITTED", msg)
+                        }
                     } else {
                         val errs = json.optJSONArray("errors")
                         if (errs != null && errs.length() > 0 && elapsed > 800L) {
@@ -840,9 +889,21 @@ class MainActivity : AppCompatActivity() {
             }
 
             WorkflowState.WAIT_VEHICLE_REVIEW -> {
+                if (lastJsAlert.contains("already used", ignoreCase = true)) {
+                    val alertMsg = lastJsAlert
+                    evalJs(PortalScripts.clickCancelJs()) { onVehicleAlertFailure(alertMsg) }
+                    return
+                }
                 evalJs(PortalScripts.checkModalStatusJs()) { json ->
                     if (!json.optBoolean("open", true)) {
-                        onVehicleStepCompleted("SUBMITTED", "Submitted from browser")
+                        val msg = lastJsAlert.ifEmpty { "Submitted from browser" }
+                        if (msg.contains("already", ignoreCase = true) || msg.contains("mapped", ignoreCase = true)) {
+                            onVehicleAlertFailure(msg)
+                        } else if (msg.contains("wrong", ignoreCase = true) || msg.contains("reason", ignoreCase = true)) {
+                            onVehicleSubmitError(msg)
+                        } else {
+                            onVehicleStepCompleted("SUBMITTED", msg)
+                        }
                     } else {
                         scheduleNextPoll(250L)
                     }
@@ -850,16 +911,46 @@ class MainActivity : AppCompatActivity() {
             }
 
             WorkflowState.WAIT_VEHICLE_SUBMIT_RESULT -> {
-                if (lastJsAlert.contains("already", ignoreCase = true) ||
-                    lastJsAlert.contains("mapped", ignoreCase = true)
-                ) {
-                    val alertMsg = lastJsAlert
-                    evalJs(PortalScripts.clickCancelJs()) {
-                        onVehicleAlertFailure(alertMsg)
-                    }
-                    return
-                }
                 evalJs(PortalScripts.checkModalStatusJs()) { json ->
+                    val submitState = json.optJSONObject("submitState")
+                    val dataCode = submitState?.optString("dataCode", "") ?: ""
+                    val serverErr = submitState?.optString("errors", "") ?: ""
+                    val httpErr = submitState?.optString("httpError", "") ?: ""
+                    val sessionExpired = submitState?.optBoolean("sessionExpired", false) == true
+
+                    if (sessionExpired) {
+                        updateBrowserStatus("Session expired — please log in & solve CAPTCHA.")
+                        binding.webView.loadUrl(PortalScripts.BASE_URL)
+                        enterState(WorkflowState.WAIT_LOGIN_FOR_VEHICLE)
+                        return@evalJs
+                    }
+                    if (httpErr.isNotEmpty() || (serverErr.isNotEmpty() && serverErr != "null")) {
+                        onVehicleSubmitError("Server error: ${httpErr.ifEmpty { serverErr }}")
+                        return@evalJs
+                    }
+
+                    val alertLower = lastJsAlert.lowercase()
+                    if (dataCode == "2" || dataCode == "4" ||
+                        alertLower.contains("already") || alertLower.contains("mapped") || alertLower.contains("used")
+                    ) {
+                        val alertMsg = lastJsAlert.ifEmpty {
+                            if (dataCode == "4") "DeviceId Already Mapped with other Vehicle" else "Vehicle already exists."
+                        }
+                        evalJs(PortalScripts.clickCancelJs()) { onVehicleAlertFailure(alertMsg) }
+                        return@evalJs
+                    }
+                    if (dataCode == "5" || dataCode == "3" || dataCode == "0" ||
+                        alertLower.contains("wrong") || alertLower.contains("reason") || alertLower.contains("try after")
+                    ) {
+                        val errMsg = lastJsAlert.ifEmpty { "Vehicle submission failed (code $dataCode)." }
+                        evalJs(PortalScripts.clickCancelJs()) { onVehicleSubmitError(errMsg) }
+                        return@evalJs
+                    }
+                    if (dataCode == "1") {
+                        onVehicleStepCompleted("SUBMITTED", lastJsAlert.ifEmpty { "Vehicle inserted successfully." })
+                        return@evalJs
+                    }
+
                     if (!json.optBoolean("open", true)) {
                         if (lastJsAlert.isEmpty()) {
                             if (submitModalClosedAtMs == 0L) {
@@ -867,16 +958,20 @@ class MainActivity : AppCompatActivity() {
                                 scheduleNextPoll(120L)
                                 return@evalJs
                             }
-                            if (System.currentTimeMillis() - submitModalClosedAtMs < 200L) {
+                            if (System.currentTimeMillis() - submitModalClosedAtMs < 250L) {
                                 scheduleNextPoll(80L)
                                 return@evalJs
                             }
                         }
                         val msg = lastJsAlert.ifEmpty { "Submitted" }
-                        if (msg.contains("already", ignoreCase = true) || msg.contains("mapped", ignoreCase = true)) {
-                            onVehicleAlertFailure(msg)
-                        } else {
-                            onVehicleStepCompleted("SUBMITTED", msg)
+                        when {
+                            msg.contains("already", ignoreCase = true) ||
+                                msg.contains("mapped", ignoreCase = true) ||
+                                msg.contains("used", ignoreCase = true) -> onVehicleAlertFailure(msg)
+                            msg.contains("wrong", ignoreCase = true) ||
+                                msg.contains("reason", ignoreCase = true) ||
+                                msg.contains("try after", ignoreCase = true) -> onVehicleSubmitError(msg)
+                            else -> onVehicleStepCompleted("SUBMITTED", msg)
                         }
                     } else {
                         val errs = json.optJSONArray("errors")
@@ -928,15 +1023,28 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun triggerModalSubmit() {
-        binding.reviewActionBar.visibility = View.GONE
-        lastJsAlert = ""
-        val nextState = when (workflowState) {
+        val current = workflowState
+        val nextState = when (current) {
             WorkflowState.WAIT_DEVICE_MODAL, WorkflowState.WAIT_DEVICE_REVIEW -> WorkflowState.WAIT_DEVICE_SUBMIT_RESULT
             WorkflowState.WAIT_VEHICLE_MODAL, WorkflowState.WAIT_VEHICLE_REVIEW -> WorkflowState.WAIT_VEHICLE_SUBMIT_RESULT
             else -> return
         }
-        evalJs(PortalScripts.clickSubmitJs()) {
-            enterState(nextState)
+        binding.reviewActionBar.visibility = View.GONE
+        lastJsAlert = ""
+        evalJs(PortalScripts.clickSubmitJs()) { res ->
+            if (!res.optBoolean("ok", false)) {
+                val err = res.optString("error", "Form validation failed before submit")
+                binding.reviewActionBar.visibility = View.VISIBLE
+                workflowState = if (nextState == WorkflowState.WAIT_DEVICE_SUBMIT_RESULT) {
+                    WorkflowState.WAIT_DEVICE_REVIEW
+                } else {
+                    WorkflowState.WAIT_VEHICLE_REVIEW
+                }
+                updateBrowserStatus("Submit blocked: $err")
+                showErrorDialog("Submission Validation Error", err)
+            } else {
+                enterState(nextState)
+            }
         }
     }
 
@@ -1058,6 +1166,32 @@ class MainActivity : AppCompatActivity() {
             binding.reviewActionBar.visibility = View.VISIBLE
             enterState(WorkflowState.WAIT_VEHICLE_REVIEW)
         }
+    }
+
+    private fun onDeviceSubmitError(errMsg: String) {
+        activePollRunnable?.let { handler.removeCallbacks(it) }
+        binding.reviewActionBar.visibility = View.GONE
+        workflowState = WorkflowState.IDLE
+
+        val dev = currentDevice ?: return
+        prefs.appendLog("PHONE DEVICE", dev.imei, "ERROR", errMsg)
+        refreshAuditLogs()
+        setLastStatus("Device ${dev.imei} error: $errMsg")
+        updateBrowserStatus("Device error: $errMsg")
+        showErrorDialog("Device Submission Error", errMsg)
+    }
+
+    private fun onVehicleSubmitError(errMsg: String) {
+        activePollRunnable?.let { handler.removeCallbacks(it) }
+        binding.reviewActionBar.visibility = View.GONE
+        workflowState = WorkflowState.IDLE
+
+        val v = currentVehicle ?: return
+        prefs.appendLog("PHONE VEHICLE", "${v.vehicleReg} (${v.imei})", "ERROR", errMsg)
+        refreshAuditLogs()
+        setLastStatus("Vehicle ${v.vehicleReg} error: $errMsg")
+        updateBrowserStatus("Vehicle error: $errMsg")
+        showErrorDialog("Vehicle Submission Error", errMsg)
     }
 
     private fun onVehicleAlertFailure(alertMsg: String) {
