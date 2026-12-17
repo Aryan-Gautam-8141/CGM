@@ -21,6 +21,8 @@ import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import com.ddr.cgmautomation.browser.PortalScripts
 import com.ddr.cgmautomation.databinding.ActivityMainBinding
 import com.ddr.cgmautomation.databinding.DialogVehicleRegBinding
@@ -67,11 +69,26 @@ class MainActivity : AppCompatActivity() {
     private var stateStartMs: Long = 0L
     private var lastJsAlert: String = ""
     private var activePollRunnable: Runnable? = null
+    private val keepAliveRunnable = object : Runnable {
+        override fun run() {
+            binding.webView.evaluateJavascript(PortalScripts.keepSessionAliveJs(), null)
+            CookieManager.getInstance().flush()
+            handler.postDelayed(this, 90_000L)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
+
+        ViewCompat.setOnApplyWindowInsetsListener(binding.root) { v, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            binding.toolbar.setPadding(0, bars.top, 0, 0)
+            binding.bottomNav.setPadding(0, 0, 0, bars.bottom)
+            v.setPadding(bars.left, 0, bars.right, 0)
+            insets
+        }
 
         prefs = AppPrefs(this)
         rtoMapping = RtoMapping.fromAssets(this)
@@ -80,6 +97,12 @@ class MainActivity : AppCompatActivity() {
         setupUi()
         setupBackNavigation()
         refreshAuditLogs()
+        handler.postDelayed(keepAliveRunnable, 90_000L)
+    }
+
+    override fun onPause() {
+        CookieManager.getInstance().flush()
+        super.onPause()
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -97,6 +120,7 @@ class MainActivity : AppCompatActivity() {
             setSupportZoom(true)
             builtInZoomControls = true
             displayZoomControls = false
+            userAgentString = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
         }
 
@@ -543,6 +567,10 @@ class MainActivity : AppCompatActivity() {
                     }
                     val device = currentDevice ?: return@evalJs
                     evalJs(PortalScripts.fillDeviceModalJs(device)) { fillRes ->
+                        if (fillRes.optBoolean("retry", false)) {
+                            scheduleNextPoll(100L)
+                            return@evalJs
+                        }
                         if (!fillRes.optBoolean("ok", false)) {
                             val err = fillRes.optString("error", "Device form verification failed")
                             workflowState = WorkflowState.IDLE
@@ -585,7 +613,8 @@ class MainActivity : AppCompatActivity() {
                 evalJs(PortalScripts.checkModalStatusJs()) { json ->
                     if (!json.optBoolean("open", true)) {
                         val msg = lastJsAlert.ifEmpty { "Submitted" }
-                        onDeviceStepCompleted("SUBMITTED", msg)
+                        val finalStatus = if (msg.contains("already exists", ignoreCase = true)) "ALREADY_EXISTS" else "SUBMITTED"
+                        onDeviceStepCompleted(finalStatus, msg)
                     } else {
                         val errs = json.optJSONArray("errors")
                         if (errs != null && errs.length() > 0 && elapsed > 800L) {
@@ -617,6 +646,10 @@ class MainActivity : AppCompatActivity() {
                     val dev = currentDevice ?: return@evalJs
                     val dates = GpsBullParser.computeInstallAndWarrantyDates()
                     evalJs(PortalScripts.checkImeiAndPrefillVehicleJs(dev.imei, dates)) { res ->
+                        if (res.optBoolean("retry", false)) {
+                            scheduleNextPoll(100L)
+                            return@evalJs
+                        }
                         if (res.optBoolean("alreadyRegistered", false)) {
                             val msg = "Vehicle is already registered — IMEI ${dev.imei} is already assigned to another vehicle. Stopped filling details."
                             workflowState = WorkflowState.IDLE
@@ -792,6 +825,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleVehicleFillResponse(vehicle: VehicleEntry, fillRes: JSONObject) {
+        if (fillRes.optBoolean("retry", false)) {
+            if (workflowState == WorkflowState.WAIT_VEHICLE_MODAL) {
+                scheduleNextPoll(100L)
+            } else {
+                handler.postDelayed({
+                    evalJs(PortalScripts.finishVehicleWithRegJs(vehicle)) { retryRes ->
+                        handleVehicleFillResponse(vehicle, retryRes)
+                    }
+                }, 100L)
+            }
+            return
+        }
         if (fillRes.optBoolean("alreadyRegistered", false)) {
             val msg = "Vehicle is already registered — IMEI ${vehicle.imei} is already assigned to another vehicle. Stopped filling details."
             workflowState = WorkflowState.IDLE
@@ -886,6 +931,7 @@ class MainActivity : AppCompatActivity() {
     """.trimIndent()
 
     override fun onDestroy() {
+        handler.removeCallbacks(keepAliveRunnable)
         activePollRunnable?.let { handler.removeCallbacks(it) }
         ioExecutor.shutdownNow()
         super.onDestroy()
