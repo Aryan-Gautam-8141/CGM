@@ -1,0 +1,8 @@
+node_modules/
+.browser-profile/
+.env
+devices.txt
+vehicles.txt
+results.csv
+vehicle_results.csv
+*.log

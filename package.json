@@ -1,0 +1,17 @@
+{
+  "name": "cgm-device-automation",
+  "version": "1.0.0",
+  "description": "Device Masters & Vehicle Master automation for Gujarat VTMS CGM portal from GPSBull AI text",
+  "main": "cgm_automation.js",
+  "scripts": {
+    "start": "node cgm_automation.js",
+    "device": "node device_automation.js",
+    "vehicle": "node vehicle_automation.js",
+    "full": "node cgm_automation.js",
+    "auto": "node cgm_automation.js --auto-submit",
+    "test": "node --test test_parser.js"
+  },
+  "dependencies": {
+    "playwright-core": "^1.59.1"
+  }
+}

@@ -1,0 +1,2 @@
+# One "<VehicleReg> <IMEI>" entry per line:
+GJ16UU5529 864000082472320

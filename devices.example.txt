@@ -1,0 +1,22 @@
+*Details* ✓
+UID: 261110111055162
+Vahan: GPSB4GA112611055162
+IMEI: 864000082472320
+ICCID: 89914909100031458207
+Device Type: Growspace
+Phone 1: 5754343439718
+Phone 2: 5752172602297
+Phone 3: 5755171162309
+
+*Status:*
+Sale Status: Dispatched
+Backend: CGM (BOX-2026-1335)
+SIM Status: Provisioned
+Online: Offline (Never connected)
+
+*Billing Info:*
+Dealer Name: Ddr Electronics
+Billing Network: A+V
+Billing Tenure: 1
+Active Network: Not set
+Activation: Pending
