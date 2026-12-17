@@ -54,8 +54,6 @@ async function launchBrowser() {
 }
 
 async function ensureLoggedInAndAt(page, targetUrl, targetFragment) {
-  await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
-
   const isAddButtonVisible = async () => {
     try {
       return await page.locator("a.k-grid-add").first().isVisible();
@@ -68,6 +66,12 @@ async function ensureLoggedInAndAt(page, targetUrl, targetFragment) {
     return;
   }
 
+  await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
+
+  if (page.url().toLowerCase().includes(targetFragment) && (await isAddButtonVisible())) {
+    return;
+  }
+
   console.log("\n==========================================================");
   console.log("LOGIN / CAPTCHA REQUIRED");
   console.log("Please enter your credentials + CAPTCHA in the Chrome window");
@@ -75,7 +79,7 @@ async function ensureLoggedInAndAt(page, targetUrl, targetFragment) {
   console.log("==========================================================\n");
 
   while (true) {
-    await page.waitForTimeout(500);
+    await page.waitForTimeout(300);
     const currentUrl = page.url().toLowerCase();
 
     if (currentUrl.includes(targetFragment) && (await isAddButtonVisible())) {
@@ -106,7 +110,7 @@ async function fillAndVerifyDeviceModal(page, device) {
 
   const addButton = page.locator("a.k-grid-add").first();
   await addButton.waitFor({ state: "visible", timeout: 15000 });
-  await addButton.click();
+  await page.evaluate(() => document.querySelector("a.k-grid-add")?.click());
 
   await page.locator(".k-window-title", { hasText: "Add device" }).waitFor({ state: "visible", timeout: 15000 });
   await page.waitForFunction(
@@ -181,14 +185,14 @@ async function fillAndVerifyDeviceModal(page, device) {
   }
 }
 
-async function fillAndVerifyVehicleModal(page, vehicle) {
+async function openVehicleModalAndPrefill(page, imei, cfg) {
   if (!page.url().toLowerCase().includes("/vehiclemaster/viewvehiclemasterlist")) {
     await page.goto(VEHICLE_MASTER_URL, { waitUntil: "domcontentloaded", timeout: 60000 });
   }
 
   const addButton = page.locator("a.k-grid-add").first();
   await addButton.waitFor({ state: "visible", timeout: 15000 });
-  await addButton.click();
+  await page.evaluate(() => document.querySelector("a.k-grid-add")?.click());
 
   await page.locator(".k-window-title", { hasText: "Add Vehicle" }).waitFor({ state: "visible", timeout: 15000 });
   await page.waitForFunction(
@@ -201,8 +205,8 @@ async function fillAndVerifyVehicleModal(page, vehicle) {
     { timeout: 15000 }
   );
 
-  // Check Device Id (#DeviceSrNo) FIRST; if unassigned, fill and verify all fields in one pass.
-  const result = await page.evaluate(async (cfg) => {
+  // Check Device Id (#DeviceSrNo) FIRST; if unassigned, immediately prefill Device Id + all fixed/date defaults.
+  const prefillRes = await page.evaluate(async (p) => {
     const $ = window.jQuery;
     const combo = $("#DeviceSrNo").data("kendoComboBox");
     if (!combo) throw new Error("kendoComboBox not initialized on #DeviceSrNo");
@@ -212,7 +216,7 @@ async function fillAndVerifyVehicleModal(page, vehicle) {
     const findDevice = () => {
       const data = combo.dataSource.data();
       for (let i = 0; i < data.length; i++) {
-        if (String(data[i][cTextF] ?? "").trim() === cfg.imei) {
+        if (String(data[i][cTextF] ?? "").trim() === p.imei) {
           return { idx: i, val: String(data[i][cValF] ?? "").trim() };
         }
       }
@@ -231,14 +235,7 @@ async function fillAndVerifyVehicleModal(page, vehicle) {
     combo.select(devMatch.idx);
     combo.trigger("change");
     $("#DeviceSrNo").trigger("change");
-    const visibleCombo = $(`input[name="${combo.element.attr("name")}_input"]`);
-    visibleCombo.val(cfg.imei).trigger("change").trigger("blur");
-
-    const regEl = document.querySelector("#VehicleRegNo");
-    regEl.value = cfg.vehicleReg;
-    regEl.dispatchEvent(new Event("input", { bubbles: true }));
-    regEl.dispatchEvent(new Event("change", { bubbles: true }));
-    regEl.dispatchEvent(new Event("blur", { bubbles: true }));
+    $(`input[name="${combo.element.attr("name")}_input"]`).val(p.imei).trigger("change").trigger("blur");
 
     const setDrop = (sel, val, expectedLabel) => {
       const dd = $(sel).data("kendoDropDownList");
@@ -253,10 +250,46 @@ async function fillAndVerifyVehicleModal(page, vehicle) {
       return visibleText;
     };
 
-    setDrop("#BusTypeID", cfg.vehicleTypeValue, cfg.vehicleTypeName);
-    setDrop("#MakerId", cfg.makerValue, cfg.makerName);
-    setDrop("#Fule_type_id", cfg.fuelTypeValue, cfg.fuelTypeName);
-    setDrop("#ServiceTypeId", cfg.serviceTypeValue, cfg.serviceTypeName);
+    setDrop("#BusTypeID", p.vehicleTypeValue, p.vehicleTypeName);
+    setDrop("#MakerId", p.makerValue, p.makerName);
+    setDrop("#Fule_type_id", p.fuelTypeValue, p.fuelTypeName);
+    setDrop("#ServiceTypeId", p.serviceTypeValue, p.serviceTypeName);
+
+    const setDate = (sel, parts, expected) => {
+      const picker = $(sel).data("kendoDatePicker");
+      if (!picker) throw new Error(`Missing datepicker ${sel}`);
+      picker.value(new Date(parts.year, parts.month - 1, parts.day));
+      picker.trigger("change");
+      $(sel).trigger("change").trigger("blur");
+      if (String($(sel).val() ?? "").trim() !== expected) {
+        throw new Error(`Date mismatch on ${sel}: ${$(sel).val()}`);
+      }
+    };
+    setDate("#InstallDate", p.installParts, p.installDate);
+    setDate("#WarrantyEndDate", p.warrantyParts, p.warrantyEndDate);
+
+    return { ok: true, devVal: devMatch.val };
+  }, { imei, ...cfg });
+
+  if (prefillRes.notFound) {
+    await cancelOpenModal(page);
+    const err = new Error(
+      `Vehicle is already registered — IMEI "${imei}" is already assigned to another vehicle (not in ${prefillRes.availableCount} unassigned Device Id options). Stopped filling details.`
+    );
+    err.code = "ALREADY_REGISTERED";
+    throw err;
+  }
+  return prefillRes.devVal;
+}
+
+async function finishAndVerifyVehicleModal(page, vehicle, devVal) {
+  const result = await page.evaluate((cfg) => {
+    const $ = window.jQuery;
+    const regEl = document.querySelector("#VehicleRegNo");
+    regEl.value = cfg.vehicleReg;
+    regEl.dispatchEvent(new Event("input", { bubbles: true }));
+    regEl.dispatchEvent(new Event("change", { bubbles: true }));
+    regEl.dispatchEvent(new Event("blur", { bubbles: true }));
 
     const depot = $("#DepotId").data("kendoDropDownList");
     const dTextF = depot.options.dataTextField || "Text";
@@ -280,21 +313,13 @@ async function fillAndVerifyVehicleModal(page, vehicle) {
     if (!matchedDepot) {
       throw new Error(`District not found for aliases ${JSON.stringify(cfg.districtAliases)}`);
     }
-    const districtText = setDrop("#DepotId", matchedDepot.val, matchedDepot.text);
 
-    const setDate = (sel, parts, expected) => {
-      const picker = $(sel).data("kendoDatePicker");
-      if (!picker) throw new Error(`Missing datepicker ${sel}`);
-      picker.value(new Date(parts.year, parts.month - 1, parts.day));
-      picker.trigger("change");
-      $(sel).trigger("change").trigger("blur");
-      if (String($(sel).val() ?? "").trim() !== expected) {
-        throw new Error(`Date mismatch on ${sel}: ${$(sel).val()}`);
-      }
-    };
-    setDate("#InstallDate", cfg.installParts, cfg.installDate);
-    setDate("#WarrantyEndDate", cfg.warrantyParts, cfg.warrantyEndDate);
+    depot.value(String(matchedDepot.val));
+    depot.trigger("change");
+    $("#DepotId").trigger("change");
+    const districtText = $("#DepotId").closest(".k-dropdown").find(".k-input").text().trim();
 
+    const combo = $("#DeviceSrNo").data("kendoComboBox");
     const grid = $(".k-grid[data-role='grid']").first().data("kendoGrid");
     const isValid = grid && grid.editable && grid.editable.validatable ? grid.editable.validatable.validate() : true;
     const errors = [];
@@ -308,26 +333,25 @@ async function fillAndVerifyVehicleModal(page, vehicle) {
         isValid &&
         errors.length === 0 &&
         $("#VehicleRegNo").val() === cfg.vehicleReg &&
+        districtText.toUpperCase() === matchedDepot.text.toUpperCase() &&
         combo.text().trim() === cfg.imei &&
-        String(combo.value()) === devMatch.val,
+        (!cfg.devVal || String(combo.value()) === cfg.devVal),
       districtText,
       isValid,
       errors,
     };
-  }, vehicle);
+  }, { ...vehicle, devVal });
 
-  if (result.notFound) {
-    const err = new Error(
-      `Vehicle is already registered — IMEI "${vehicle.imei}" is already assigned to another vehicle (not in ${result.availableCount} unassigned Device Id options). Stopped filling details.`
-    );
-    err.code = "ALREADY_REGISTERED";
-    throw err;
-  }
   if (!result.ok) {
     throw new Error(`Vehicle form verification failed before submit: ${JSON.stringify(result)}`);
   }
 
   return result.districtText;
+}
+
+async function fillAndVerifyVehicleModal(page, vehicle) {
+  const devVal = await openVehicleModalAndPrefill(page, vehicle.imei, vehicle);
+  return finishAndVerifyVehicleModal(page, vehicle, devVal);
 }
 
 async function submitOpenModal(page) {
@@ -395,6 +419,8 @@ module.exports = {
   launchBrowser,
   ensureLoggedInAndAt,
   fillAndVerifyDeviceModal,
+  openVehicleModalAndPrefill,
+  finishAndVerifyVehicleModal,
   fillAndVerifyVehicleModal,
   submitOpenModal,
   cancelOpenModal,

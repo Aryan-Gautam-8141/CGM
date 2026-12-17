@@ -1,6 +1,7 @@
 package com.ddr.cgmautomation.browser
 
 import com.ddr.cgmautomation.model.DeviceEntry
+import com.ddr.cgmautomation.model.InstallWarrantyDates
 import com.ddr.cgmautomation.model.VehicleEntry
 import org.json.JSONArray
 import org.json.JSONObject
@@ -27,8 +28,9 @@ object PortalScripts {
         })();
     """.trimIndent()
 
-    fun clickAddNewButtonJs(): String = """
+    fun clickAddNewButtonJs(skipManualHook: Boolean = true): String = """
         (function() {
+            window.__cgmSkipManualHook = $skipManualHook;
             var btn = document.querySelector('a.k-grid-add');
             if (!btn) return JSON.stringify({ ok: false, error: 'Add button not found' });
             btn.click();
@@ -266,8 +268,222 @@ object PortalScripts {
         """.trimIndent()
     }
 
+    fun installManualAutoDefaultsHookJs(dates: InstallWarrantyDates): String {
+        val cfg = JSONObject().apply {
+            put("installDate", dates.installDate)
+            put("installYear", dates.installParts.year)
+            put("installMonth", dates.installParts.month)
+            put("installDay", dates.installParts.day)
+            put("warrantyEndDate", dates.warrantyEndDate)
+            put("warrantyYear", dates.warrantyParts.year)
+            put("warrantyMonth", dates.warrantyParts.month)
+            put("warrantyDay", dates.warrantyParts.day)
+        }.toString()
+
+        return """
+            (function() {
+                if (window.__cgmDefaultsHookInstalled) return;
+                window.__cgmDefaultsHookInstalled = true;
+                var dCfg = $cfg;
+
+                function tryPrefillStaticModal() {
+                    if (window.__cgmSkipManualHook) return;
+                    var $ = window.jQuery;
+                    if (!$) return;
+                    var modal = document.querySelector('.k-edit-form-container');
+                    if (!modal || modal.dataset.cgmPrefilled === '1') return;
+
+                    var setDrop = function(sel, val) {
+                        var dd = $(sel).data('kendoDropDownList');
+                        if (!dd) return false;
+                        dd.value(String(val));
+                        dd.trigger('change');
+                        $(sel).trigger('change');
+                        return true;
+                    };
+                    var setDate = function(sel, y, m, d) {
+                        var picker = $(sel).data('kendoDatePicker');
+                        if (!picker) return false;
+                        picker.value(new Date(y, m - 1, d));
+                        picker.trigger('change');
+                        $(sel).trigger('change').trigger('blur');
+                        return true;
+                    };
+
+                    if ($('#Device_Id').length && $('#ModelId').data('kendoDropDownList') && $('#Type').data('kendoDropDownList')) {
+                        setDrop('#ModelId', '102');
+                        setDrop('#Type', '3');
+                        var s = document.querySelector('#SerialNo');
+                        if (s) {
+                            s.value = '';
+                            s.dispatchEvent(new Event('change', { bubbles: true }));
+                        }
+                        modal.dataset.cgmPrefilled = '1';
+                    } else if ($('#VehicleRegNo').length && $('#BusTypeID').data('kendoDropDownList') && $('#InstallDate').data('kendoDatePicker')) {
+                        setDrop('#BusTypeID', '36');
+                        setDrop('#MakerId', '46');
+                        setDrop('#Fule_type_id', '8');
+                        setDrop('#ServiceTypeId', '1');
+                        setDate('#InstallDate', dCfg.installYear, dCfg.installMonth, dCfg.installDay);
+                        setDate('#WarrantyEndDate', dCfg.warrantyYear, dCfg.warrantyMonth, dCfg.warrantyDay);
+                        modal.dataset.cgmPrefilled = '1';
+                    }
+                }
+
+                var observer = new MutationObserver(function() {
+                    setTimeout(tryPrefillStaticModal, 60);
+                });
+                observer.observe(document.body, { childList: true, subtree: true });
+                tryPrefillStaticModal();
+            })();
+        """.trimIndent()
+    }
+
+    fun checkImeiAndPrefillVehicleJs(imei: String, dates: InstallWarrantyDates): String {
+        val payload = JSONObject().apply {
+            put("imei", imei)
+            put("installDate", dates.installDate)
+            put("installYear", dates.installParts.year)
+            put("installMonth", dates.installParts.month)
+            put("installDay", dates.installParts.day)
+            put("warrantyEndDate", dates.warrantyEndDate)
+            put("warrantyYear", dates.warrantyParts.year)
+            put("warrantyMonth", dates.warrantyParts.month)
+            put("warrantyDay", dates.warrantyParts.day)
+        }.toString()
+
+        return """
+            (function() {
+                try {
+                    window.__cgmComboReadStarted = false;
+                    var cfg = $payload;
+                    var $ = window.jQuery;
+                    var combo = $('#DeviceSrNo').data('kendoComboBox');
+                    if (!combo) throw new Error('Missing #DeviceSrNo ComboBox');
+                    var textField = combo.options.dataTextField || 'Text';
+                    var items = combo.dataSource.data();
+                    var foundIdx = -1;
+                    for (var i = 0; i < items.length; i++) {
+                        if (String(items[i][textField] || '').trim() === cfg.imei) {
+                            foundIdx = i;
+                            break;
+                        }
+                    }
+                    if (foundIdx < 0) {
+                        var cancelBtn = document.querySelector('.k-edit-form-container a.k-grid-cancel');
+                        if (cancelBtn) cancelBtn.click();
+                        return JSON.stringify({ ok: false, alreadyRegistered: true, availableCount: items.length });
+                    }
+
+                    combo.select(foundIdx);
+                    combo.trigger('change');
+                    $('#DeviceSrNo').trigger('change');
+                    $('input[name="' + combo.element.attr('name') + '_input"]').val(cfg.imei).trigger('change').trigger('blur');
+
+                    function setDrop(sel, val) {
+                        var dd = $(sel).data('kendoDropDownList');
+                        if (!dd) throw new Error('Missing dropdown ' + sel);
+                        dd.value(String(val));
+                        dd.trigger('change');
+                        $(sel).trigger('change');
+                    }
+                    setDrop('#BusTypeID', '36');
+                    setDrop('#MakerId', '46');
+                    setDrop('#Fule_type_id', '8');
+                    setDrop('#ServiceTypeId', '1');
+
+                    function setDate(sel, y, m, d, expectedStr) {
+                        var picker = $(sel).data('kendoDatePicker');
+                        if (!picker) throw new Error('Missing datepicker ' + sel);
+                        picker.value(new Date(y, m - 1, d));
+                        picker.trigger('change');
+                        $(sel).trigger('change').trigger('blur');
+                        if (String($(sel).val() || '').trim() !== expectedStr) {
+                            throw new Error('Date mismatch on ' + sel + ': ' + $(sel).val());
+                        }
+                    }
+                    setDate('#InstallDate', cfg.installYear, cfg.installMonth, cfg.installDay, cfg.installDate);
+                    setDate('#WarrantyEndDate', cfg.warrantyYear, cfg.warrantyMonth, cfg.warrantyDay, cfg.warrantyEndDate);
+
+                    return JSON.stringify({ ok: true });
+                } catch (e) {
+                    return JSON.stringify({ ok: false, error: e.message || String(e) });
+                }
+            })();
+        """.trimIndent()
+    }
+
+    fun finishVehicleWithRegJs(vehicle: VehicleEntry): String {
+        val payload = JSONObject().apply {
+            put("vehicleReg", vehicle.vehicleReg)
+            put("imei", vehicle.imei)
+            put("districtAliases", JSONArray(vehicle.districtAliases))
+        }.toString()
+
+        return """
+            (function() {
+                try {
+                    var cfg = $payload;
+                    var $ = window.jQuery;
+                    var regEl = document.querySelector('#VehicleRegNo');
+                    if (!regEl) throw new Error('Missing #VehicleRegNo');
+                    regEl.value = cfg.vehicleReg;
+                    regEl.dispatchEvent(new Event('input', { bubbles: true }));
+                    regEl.dispatchEvent(new Event('change', { bubbles: true }));
+                    regEl.dispatchEvent(new Event('blur', { bubbles: true }));
+
+                    var depot = $('#DepotId').data('kendoDropDownList');
+                    var dTextF = depot.options.dataTextField || 'Text';
+                    var dValF = depot.options.dataValueField || 'Value';
+                    var dItems = depot.dataSource.data();
+                    var norm = function(s) { return String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, ''); };
+                    var matchedDepot = null;
+                    for (var a = 0; a < cfg.districtAliases.length && !matchedDepot; a++) {
+                        var target = cfg.districtAliases[a].toUpperCase();
+                        for (var j = 0; j < dItems.length; j++) {
+                            if (String(dItems[j][dTextF] || '').trim().toUpperCase() === target) {
+                                matchedDepot = { val: String(dItems[j][dValF]), text: String(dItems[j][dTextF]).trim() };
+                                break;
+                            }
+                        }
+                    }
+                    for (var a2 = 0; a2 < cfg.districtAliases.length && !matchedDepot; a2++) {
+                        var nTarget = norm(cfg.districtAliases[a2]);
+                        for (var j2 = 0; j2 < dItems.length; j2++) {
+                            if (norm(dItems[j2][dTextF]) === nTarget) {
+                                matchedDepot = { val: String(dItems[j2][dValF]), text: String(dItems[j2][dTextF]).trim() };
+                                break;
+                            }
+                        }
+                    }
+                    if (!matchedDepot) {
+                        throw new Error('District not found for aliases ' + JSON.stringify(cfg.districtAliases));
+                    }
+                    depot.value(matchedDepot.val);
+                    depot.trigger('change');
+                    $('#DepotId').trigger('change');
+
+                    var combo = $('#DeviceSrNo').data('kendoComboBox');
+                    var grid = $('.k-grid[data-role="grid"]').first().data('kendoGrid');
+                    var valid = (grid && grid.editable && grid.editable.validatable)
+                        ? grid.editable.validatable.validate() : true;
+
+                    return JSON.stringify({
+                        ok: !!valid && $('#VehicleRegNo').val() === cfg.vehicleReg &&
+                            combo && combo.text().trim() === cfg.imei && String(combo.value()).length > 0,
+                        district: matchedDepot.text,
+                        valid: valid
+                    });
+                } catch (e) {
+                    return JSON.stringify({ ok: false, error: e.message || String(e) });
+                }
+            })();
+        """.trimIndent()
+    }
+
     fun clickSubmitJs(): String = """
         (function() {
+            window.__cgmSkipManualHook = false;
             var btn = document.querySelector('.k-edit-form-container a.k-grid-update');
             if (!btn) return JSON.stringify({ ok: false, error: 'Submit button not found' });
             btn.click();
@@ -277,6 +493,7 @@ object PortalScripts {
 
     fun clickCancelJs(): String = """
         (function() {
+            window.__cgmSkipManualHook = false;
             var btn = document.querySelector('.k-edit-form-container a.k-grid-cancel');
             if (btn) btn.click();
             return JSON.stringify({ ok: true });

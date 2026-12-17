@@ -2,7 +2,12 @@
 
 const fs = require("fs");
 const path = require("path");
-const { parseDevices, buildVehicleEntry } = require("./parser");
+const {
+  VEHICLE_DEFAULTS,
+  parseDevices,
+  buildVehicleEntry,
+  computeInstallAndWarrantyDates,
+} = require("./parser");
 const {
   DEVICE_MASTER_URL,
   VEHICLE_MASTER_URL,
@@ -12,6 +17,8 @@ const {
   launchBrowser,
   ensureLoggedInAndAt,
   fillAndVerifyDeviceModal,
+  openVehicleModalAndPrefill,
+  finishAndVerifyVehicleModal,
   fillAndVerifyVehicleModal,
   submitOpenModal,
   cancelOpenModal,
@@ -142,18 +149,47 @@ async function processDeviceAndVehicleBatch(page, rl, devices, autoSubmit) {
       }
     }
 
-    // Step 2: Automatically ask only for Vehicle Reg (unless already present in block)
+    // Step 2: Immediately open Vehicle Master, check IMEI, and prefill fixed fields BEFORE asking Vehicle Reg
     let reg = device.vehicleReg;
+    let prefilledDevVal = null;
+
     if (!reg) {
+      try {
+        await ensureLoggedInAndAt(page, VEHICLE_MASTER_URL, "/vehiclemaster/viewvehiclemasterlist");
+        const prefillCfg = { ...VEHICLE_DEFAULTS, ...computeInstallAndWarrantyDates() };
+        prefilledDevVal = await openVehicleModalAndPrefill(page, device.imei, prefillCfg);
+        console.log(`  [PRE-FILLED] Device Id (${device.imei}) + fixed Vehicle Master fields are ready.`);
+      } catch (err) {
+        if (err.code === "ALREADY_REGISTERED") {
+          console.warn(`  [ALREADY REGISTERED] ${err.message}`);
+          logVehicleCsv(
+            {
+              vehicleReg: "",
+              imei: device.imei,
+              rtoCode: "",
+              districtName: "",
+              ...VEHICLE_DEFAULTS,
+              ...computeInstallAndWarrantyDates(),
+            },
+            "",
+            "ALREADY_REGISTERED",
+            err.message
+          );
+          await cancelOpenModal(page);
+          continue;
+        }
+        throw err;
+      }
+
       reg = await askQuestion(
         rl,
         `\n  Now add Vehicle for IMEI ${device.imei} — enter Vehicle Reg No (e.g., GJ16UU5529, or press Enter to skip): `
       );
-    }
-
-    if (!reg.trim()) {
-      console.log(`  [SKIPPED VEHICLE] No Vehicle Reg entered for ${device.imei}.`);
-      continue;
+      if (!reg.trim()) {
+        await cancelOpenModal(page);
+        console.log(`  [SKIPPED VEHICLE] No Vehicle Reg entered for ${device.imei}.`);
+        continue;
+      }
     }
 
     const vehicle = buildVehicleEntry(reg.trim(), device.imei);
@@ -161,8 +197,12 @@ async function processDeviceAndVehicleBatch(page, rl, devices, autoSubmit) {
 
     let matchedDistrict = vehicle.districtName;
     try {
-      await ensureLoggedInAndAt(page, VEHICLE_MASTER_URL, "/vehiclemaster/viewvehiclemasterlist");
-      matchedDistrict = await fillAndVerifyVehicleModal(page, vehicle);
+      if (prefilledDevVal !== null) {
+        matchedDistrict = await finishAndVerifyVehicleModal(page, vehicle, prefilledDevVal);
+      } else {
+        await ensureLoggedInAndAt(page, VEHICLE_MASTER_URL, "/vehiclemaster/viewvehiclemasterlist");
+        matchedDistrict = await fillAndVerifyVehicleModal(page, vehicle);
+      }
 
       const decision = await confirmAndSubmit(
         rl,

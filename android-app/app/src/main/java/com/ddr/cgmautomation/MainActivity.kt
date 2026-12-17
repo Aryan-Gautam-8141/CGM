@@ -42,6 +42,8 @@ class MainActivity : AppCompatActivity() {
         WAIT_DEVICE_MODAL,
         WAIT_DEVICE_REVIEW,
         WAIT_DEVICE_SUBMIT_RESULT,
+        PREFILL_VEHICLE_LOGIN,
+        PREFILL_VEHICLE_MODAL,
         WAIT_LOGIN_FOR_VEHICLE,
         WAIT_VEHICLE_MODAL,
         WAIT_VEHICLE_REVIEW,
@@ -60,6 +62,8 @@ class MainActivity : AppCompatActivity() {
     private var pendingDevices: MutableList<DeviceEntry> = mutableListOf()
     private var currentDevice: DeviceEntry? = null
     private var currentVehicle: VehicleEntry? = null
+    private var vehicleModalPrefilled: Boolean = false
+    private var pendingVehiclePromptNote: String = ""
     private var stateStartMs: Long = 0L
     private var lastJsAlert: String = ""
     private var activePollRunnable: Runnable? = null
@@ -104,7 +108,15 @@ class MainActivity : AppCompatActivity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 CookieManager.getInstance().flush()
-                if (workflowState == WorkflowState.WAIT_LOGIN_FOR_DEVICE || workflowState == WorkflowState.WAIT_LOGIN_FOR_VEHICLE) {
+                val lowerUrl = url?.lowercase().orEmpty()
+                if (lowerUrl.contains("/devicemaster/") || lowerUrl.contains("/vehiclemaster/")) {
+                    val dates = GpsBullParser.computeInstallAndWarrantyDates()
+                    binding.webView.evaluateJavascript(PortalScripts.installManualAutoDefaultsHookJs(dates), null)
+                }
+                if (workflowState == WorkflowState.WAIT_LOGIN_FOR_DEVICE ||
+                    workflowState == WorkflowState.WAIT_LOGIN_FOR_VEHICLE ||
+                    workflowState == WorkflowState.PREFILL_VEHICLE_LOGIN
+                ) {
                     activePollRunnable?.let { handler.removeCallbacks(it) }
                     handler.post { pollWorkflowStep() }
                 }
@@ -303,11 +315,11 @@ class MainActivity : AppCompatActivity() {
 
         currentDevice = next
         currentVehicle = null
+        vehicleModalPrefilled = false
         lastJsAlert = ""
         binding.bottomNav.selectedItemId = R.id.nav_browser
         updateBrowserStatus("Opening Device Masters for IMEI ${next.imei}...")
-        binding.webView.loadUrl(PortalScripts.DEVICE_MASTER_URL)
-        enterState(WorkflowState.WAIT_LOGIN_FOR_DEVICE)
+        navigateOrReuse(PortalScripts.DEVICE_MASTER_URL, "/devicemaster/viewdevicelist", WorkflowState.WAIT_LOGIN_FOR_DEVICE)
     }
 
     private fun runNextPcDevice() {
@@ -400,9 +412,16 @@ class MainActivity : AppCompatActivity() {
         currentVehicle = entry
         lastJsAlert = ""
         binding.bottomNav.selectedItemId = R.id.nav_browser
+        if (vehicleModalPrefilled) {
+            vehicleModalPrefilled = false
+            updateBrowserStatus("Filling Vehicle Reg ${entry.vehicleReg} (${entry.districtName})...")
+            evalJs(PortalScripts.finishVehicleWithRegJs(entry)) { fillRes ->
+                handleVehicleFillResponse(entry, fillRes)
+            }
+            return
+        }
         updateBrowserStatus("Opening Vehicle Master for ${entry.vehicleReg} (${entry.districtName})...")
-        binding.webView.loadUrl(PortalScripts.VEHICLE_MASTER_URL)
-        enterState(WorkflowState.WAIT_LOGIN_FOR_VEHICLE)
+        navigateOrReuse(PortalScripts.VEHICLE_MASTER_URL, "/vehiclemaster/viewvehiclemasterlist", WorkflowState.WAIT_LOGIN_FOR_VEHICLE)
     }
 
     private fun showVehicleRegDialog(prefillImei: String, allowEditImei: Boolean, headerNote: String) {
@@ -456,7 +475,12 @@ class MainActivity : AppCompatActivity() {
             }
             .setNegativeButton("Skip") { _, _ ->
                 if (runMode == RunMode.PHONE_WEBVIEW) {
-                    runNextPhoneDevice()
+                    if (vehicleModalPrefilled) {
+                        vehicleModalPrefilled = false
+                        evalJs(PortalScripts.clickCancelJs()) { runNextPhoneDevice() }
+                    } else {
+                        runNextPhoneDevice()
+                    }
                 } else if (pendingDevices.isNotEmpty()) {
                     runNextPcDevice()
                 }
@@ -464,11 +488,19 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun navigateOrReuse(targetUrl: String, targetFragment: String, targetState: WorkflowState) {
+        val currentUrl = binding.webView.url?.lowercase().orEmpty()
+        if (!currentUrl.contains(targetFragment)) {
+            binding.webView.loadUrl(targetUrl)
+        }
+        enterState(targetState)
+    }
+
     private fun enterState(newState: WorkflowState) {
         activePollRunnable?.let { handler.removeCallbacks(it) }
         workflowState = newState
         stateStartMs = System.currentTimeMillis()
-        scheduleNextPoll(100L)
+        scheduleNextPoll(25L)
     }
 
     private fun scheduleNextPoll(delayMs: Long) {
@@ -482,7 +514,9 @@ class MainActivity : AppCompatActivity() {
         if (state == WorkflowState.IDLE) return
 
         val elapsed = System.currentTimeMillis() - stateStartMs
-        val isLoginWait = state == WorkflowState.WAIT_LOGIN_FOR_DEVICE || state == WorkflowState.WAIT_LOGIN_FOR_VEHICLE
+        val isLoginWait = state == WorkflowState.WAIT_LOGIN_FOR_DEVICE ||
+            state == WorkflowState.WAIT_LOGIN_FOR_VEHICLE ||
+            state == WorkflowState.PREFILL_VEHICLE_LOGIN
         if (!isLoginWait && elapsed > 25000L) {
             workflowState = WorkflowState.IDLE
             binding.reviewActionBar.visibility = View.GONE
@@ -493,36 +527,18 @@ class MainActivity : AppCompatActivity() {
 
         when (state) {
             WorkflowState.WAIT_LOGIN_FOR_DEVICE -> {
-                evalJs(PortalScripts.checkPageStateJs()) { json ->
-                    val hasLogin = json.optBoolean("hasLogin", false)
-                    val hasAdd = json.optBoolean("hasAddBtn", false)
-                    val hasLoggedInMenu = json.optBoolean("hasLoggedInMenu", false)
-                    val url = json.optString("url")
-
-                    when {
-                        url.contains("/devicemaster/viewdevicelist") && hasAdd -> {
-                            evalJs(PortalScripts.clickAddNewButtonJs()) {
-                                updateBrowserStatus("Opening Add device modal...")
-                                enterState(WorkflowState.WAIT_DEVICE_MODAL)
-                            }
-                        }
-                        hasLoggedInMenu && !url.contains("/devicemaster/viewdevicelist") -> {
-                            binding.webView.loadUrl(PortalScripts.DEVICE_MASTER_URL)
-                            scheduleNextPoll(400L)
-                        }
-                        hasLogin -> {
-                            updateBrowserStatus("Please enter credentials + CAPTCHA and tap Login.")
-                            scheduleNextPoll(500L)
-                        }
-                        else -> scheduleNextPoll(350L)
-                    }
-                }
+                handleLoginOrPageNavigation(
+                    targetUrl = PortalScripts.DEVICE_MASTER_URL,
+                    targetFragment = "/devicemaster/viewdevicelist",
+                    statusWhenReady = "Opening Add device modal...",
+                    nextModalState = WorkflowState.WAIT_DEVICE_MODAL
+                )
             }
 
             WorkflowState.WAIT_DEVICE_MODAL -> {
                 evalJs(PortalScripts.checkDeviceModalReadyJs()) { json ->
                     if (!json.optBoolean("ready", false)) {
-                        scheduleNextPoll(150L)
+                        scheduleNextPoll(50L)
                         return@evalJs
                     }
                     val device = currentDevice ?: return@evalJs
@@ -553,7 +569,7 @@ class MainActivity : AppCompatActivity() {
                     if (!json.optBoolean("open", true)) {
                         onDeviceStepCompleted("SUBMITTED", "Submitted from browser")
                     } else {
-                        scheduleNextPoll(600L)
+                        scheduleNextPoll(250L)
                     }
                 }
             }
@@ -572,81 +588,78 @@ class MainActivity : AppCompatActivity() {
                         onDeviceStepCompleted("SUBMITTED", msg)
                     } else {
                         val errs = json.optJSONArray("errors")
-                        if (errs != null && errs.length() > 0 && elapsed > 1200L) {
+                        if (errs != null && errs.length() > 0 && elapsed > 800L) {
                             binding.reviewActionBar.visibility = View.VISIBLE
                             updateBrowserStatus("Validation error: ${errs.optString(0)}")
                             workflowState = WorkflowState.WAIT_DEVICE_REVIEW
                         } else {
-                            scheduleNextPoll(150L)
+                            scheduleNextPoll(50L)
                         }
+                    }
+                }
+            }
+
+            WorkflowState.PREFILL_VEHICLE_LOGIN -> {
+                handleLoginOrPageNavigation(
+                    targetUrl = PortalScripts.VEHICLE_MASTER_URL,
+                    targetFragment = "/vehiclemaster/viewvehiclemasterlist",
+                    statusWhenReady = "Checking IMEI & pre-filling fixed Vehicle fields...",
+                    nextModalState = WorkflowState.PREFILL_VEHICLE_MODAL
+                )
+            }
+
+            WorkflowState.PREFILL_VEHICLE_MODAL -> {
+                evalJs(PortalScripts.checkVehicleModalReadyJs()) { json ->
+                    if (!json.optBoolean("ready", false)) {
+                        scheduleNextPoll(50L)
+                        return@evalJs
+                    }
+                    val dev = currentDevice ?: return@evalJs
+                    val dates = GpsBullParser.computeInstallAndWarrantyDates()
+                    evalJs(PortalScripts.checkImeiAndPrefillVehicleJs(dev.imei, dates)) { res ->
+                        if (res.optBoolean("alreadyRegistered", false)) {
+                            val msg = "Vehicle is already registered — IMEI ${dev.imei} is already assigned to another vehicle. Stopped filling details."
+                            workflowState = WorkflowState.IDLE
+                            vehicleModalPrefilled = false
+                            prefs.appendLog("PHONE VEHICLE", dev.imei, "ALREADY_REGISTERED", msg)
+                            refreshAuditLogs()
+                            updateBrowserStatus("Already Registered: ${dev.imei}")
+                            setLastStatus(msg)
+                            showErrorDialog("Vehicle Already Registered", msg)
+                            return@evalJs
+                        }
+                        if (!res.optBoolean("ok", false)) {
+                            val err = res.optString("error", "Failed to prefill Vehicle Master")
+                            workflowState = WorkflowState.IDLE
+                            showErrorDialog("Vehicle Prefill Error", err)
+                            return@evalJs
+                        }
+                        vehicleModalPrefilled = true
+                        workflowState = WorkflowState.IDLE
+                        updateBrowserStatus("Fixed fields & IMEI ${dev.imei} pre-filled! Enter Vehicle Reg No.")
+                        showVehicleRegDialog(prefillImei = dev.imei, allowEditImei = false, headerNote = pendingVehiclePromptNote)
                     }
                 }
             }
 
             WorkflowState.WAIT_LOGIN_FOR_VEHICLE -> {
-                evalJs(PortalScripts.checkPageStateJs()) { json ->
-                    val hasLogin = json.optBoolean("hasLogin", false)
-                    val hasAdd = json.optBoolean("hasAddBtn", false)
-                    val hasLoggedInMenu = json.optBoolean("hasLoggedInMenu", false)
-                    val url = json.optString("url")
-
-                    when {
-                        url.contains("/vehiclemaster/viewvehiclemasterlist") && hasAdd -> {
-                            evalJs(PortalScripts.clickAddNewButtonJs()) {
-                                updateBrowserStatus("Checking Device Id availability in Add Vehicle...")
-                                enterState(WorkflowState.WAIT_VEHICLE_MODAL)
-                            }
-                        }
-                        hasLoggedInMenu && !url.contains("/vehiclemaster/viewvehiclemasterlist") -> {
-                            binding.webView.loadUrl(PortalScripts.VEHICLE_MASTER_URL)
-                            scheduleNextPoll(400L)
-                        }
-                        hasLogin -> {
-                            updateBrowserStatus("Please enter credentials + CAPTCHA and tap Login.")
-                            scheduleNextPoll(500L)
-                        }
-                        else -> scheduleNextPoll(350L)
-                    }
-                }
+                handleLoginOrPageNavigation(
+                    targetUrl = PortalScripts.VEHICLE_MASTER_URL,
+                    targetFragment = "/vehiclemaster/viewvehiclemasterlist",
+                    statusWhenReady = "Checking Device Id availability in Add Vehicle...",
+                    nextModalState = WorkflowState.WAIT_VEHICLE_MODAL
+                )
             }
 
             WorkflowState.WAIT_VEHICLE_MODAL -> {
                 evalJs(PortalScripts.checkVehicleModalReadyJs()) { json ->
                     if (!json.optBoolean("ready", false)) {
-                        scheduleNextPoll(150L)
+                        scheduleNextPoll(50L)
                         return@evalJs
                     }
                     val vehicle = currentVehicle ?: return@evalJs
                     evalJs(PortalScripts.checkAndFillVehicleModalJs(vehicle)) { fillRes ->
-                        if (fillRes.optBoolean("alreadyRegistered", false)) {
-                            val msg = "Vehicle is already registered — IMEI ${vehicle.imei} is already assigned to another vehicle. Stopped filling details."
-                            workflowState = WorkflowState.IDLE
-                            binding.reviewActionBar.visibility = View.GONE
-                            prefs.appendLog("PHONE VEHICLE", "${vehicle.vehicleReg} (${vehicle.imei})", "ALREADY_REGISTERED", msg)
-                            refreshAuditLogs()
-                            updateBrowserStatus("Already Registered: ${vehicle.imei}")
-                            setLastStatus(msg)
-                            showErrorDialog("Vehicle Already Registered", msg)
-                            return@evalJs
-                        }
-
-                        if (!fillRes.optBoolean("ok", false)) {
-                            val err = fillRes.optString("error", "Vehicle form verification failed")
-                            workflowState = WorkflowState.IDLE
-                            prefs.appendLog("PHONE VEHICLE", vehicle.vehicleReg, "ERROR", err)
-                            showErrorDialog("Vehicle Form Error", err)
-                            return@evalJs
-                        }
-
-                        val district = fillRes.optString("district", vehicle.districtName)
-                        if (binding.switchAutoSubmit.isChecked) {
-                            updateBrowserStatus("Vehicle ${vehicle.vehicleReg} ($district) filled — submitting...")
-                            triggerModalSubmit()
-                        } else {
-                            updateBrowserStatus("Vehicle ${vehicle.vehicleReg} ($district) filled — review & tap Submit Form.")
-                            binding.reviewActionBar.visibility = View.VISIBLE
-                            enterState(WorkflowState.WAIT_VEHICLE_REVIEW)
-                        }
+                        handleVehicleFillResponse(vehicle, fillRes)
                     }
                 }
             }
@@ -656,7 +669,7 @@ class MainActivity : AppCompatActivity() {
                     if (!json.optBoolean("open", true)) {
                         onVehicleStepCompleted("SUBMITTED", "Submitted from browser")
                     } else {
-                        scheduleNextPoll(600L)
+                        scheduleNextPoll(250L)
                     }
                 }
             }
@@ -668,18 +681,50 @@ class MainActivity : AppCompatActivity() {
                         onVehicleStepCompleted("SUBMITTED", msg)
                     } else {
                         val errs = json.optJSONArray("errors")
-                        if (errs != null && errs.length() > 0 && elapsed > 1200L) {
+                        if (errs != null && errs.length() > 0 && elapsed > 800L) {
                             binding.reviewActionBar.visibility = View.VISIBLE
                             updateBrowserStatus("Validation error: ${errs.optString(0)}")
                             workflowState = WorkflowState.WAIT_VEHICLE_REVIEW
                         } else {
-                            scheduleNextPoll(150L)
+                            scheduleNextPoll(50L)
                         }
                     }
                 }
             }
 
             WorkflowState.IDLE -> Unit
+        }
+    }
+
+    private fun handleLoginOrPageNavigation(
+        targetUrl: String,
+        targetFragment: String,
+        statusWhenReady: String,
+        nextModalState: WorkflowState
+    ) {
+        evalJs(PortalScripts.checkPageStateJs()) { json ->
+            val hasLogin = json.optBoolean("hasLogin", false)
+            val hasAdd = json.optBoolean("hasAddBtn", false)
+            val hasLoggedInMenu = json.optBoolean("hasLoggedInMenu", false)
+            val url = json.optString("url")
+
+            when {
+                url.contains(targetFragment) && hasAdd -> {
+                    evalJs(PortalScripts.clickAddNewButtonJs()) {
+                        updateBrowserStatus(statusWhenReady)
+                        enterState(nextModalState)
+                    }
+                }
+                hasLoggedInMenu && !url.contains(targetFragment) -> {
+                    binding.webView.loadUrl(targetUrl)
+                    scheduleNextPoll(200L)
+                }
+                hasLogin -> {
+                    updateBrowserStatus("Please enter credentials + CAPTCHA and tap Login.")
+                    scheduleNextPoll(300L)
+                }
+                else -> scheduleNextPoll(200L)
+            }
         }
     }
 
@@ -735,12 +780,46 @@ class MainActivity : AppCompatActivity() {
         if (dev.vehicleReg.isNotEmpty()) {
             startPhoneVehicleStep(dev.vehicleReg, dev.imei)
         } else {
-            val promptNote = if (status == "ALREADY_EXISTS") {
-                "Device ${dev.imei} already exists in Device Masters.\nEnter Vehicle Reg No to register Vehicle:"
+            pendingVehiclePromptNote = if (status == "ALREADY_EXISTS") {
+                "Device ${dev.imei} already exists in Device Masters.\nFixed Vehicle fields are pre-filled — enter Vehicle Reg No:"
             } else {
-                "Device ${dev.imei} submitted!\nEnter Vehicle Reg No to add in Vehicle Master:"
+                "Device ${dev.imei} submitted!\nFixed Vehicle fields are pre-filled — enter Vehicle Reg No:"
             }
-            showVehicleRegDialog(prefillImei = dev.imei, allowEditImei = false, headerNote = promptNote)
+            vehicleModalPrefilled = false
+            updateBrowserStatus("Opening Vehicle Master to prefill for ${dev.imei}...")
+            navigateOrReuse(PortalScripts.VEHICLE_MASTER_URL, "/vehiclemaster/viewvehiclemasterlist", WorkflowState.PREFILL_VEHICLE_LOGIN)
+        }
+    }
+
+    private fun handleVehicleFillResponse(vehicle: VehicleEntry, fillRes: JSONObject) {
+        if (fillRes.optBoolean("alreadyRegistered", false)) {
+            val msg = "Vehicle is already registered — IMEI ${vehicle.imei} is already assigned to another vehicle. Stopped filling details."
+            workflowState = WorkflowState.IDLE
+            binding.reviewActionBar.visibility = View.GONE
+            prefs.appendLog("PHONE VEHICLE", "${vehicle.vehicleReg} (${vehicle.imei})", "ALREADY_REGISTERED", msg)
+            refreshAuditLogs()
+            updateBrowserStatus("Already Registered: ${vehicle.imei}")
+            setLastStatus(msg)
+            showErrorDialog("Vehicle Already Registered", msg)
+            return
+        }
+
+        if (!fillRes.optBoolean("ok", false)) {
+            val err = fillRes.optString("error", "Vehicle form verification failed")
+            workflowState = WorkflowState.IDLE
+            prefs.appendLog("PHONE VEHICLE", vehicle.vehicleReg, "ERROR", err)
+            showErrorDialog("Vehicle Form Error", err)
+            return
+        }
+
+        val district = fillRes.optString("district", vehicle.districtName)
+        if (binding.switchAutoSubmit.isChecked) {
+            updateBrowserStatus("Vehicle ${vehicle.vehicleReg} ($district) filled — submitting...")
+            triggerModalSubmit()
+        } else {
+            updateBrowserStatus("Vehicle ${vehicle.vehicleReg} ($district) filled — review & tap Submit Form.")
+            binding.reviewActionBar.visibility = View.VISIBLE
+            enterState(WorkflowState.WAIT_VEHICLE_REVIEW)
         }
     }
 
