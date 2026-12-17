@@ -1,0 +1,302 @@
+package com.ddr.cgmautomation.browser
+
+import com.ddr.cgmautomation.model.DeviceEntry
+import com.ddr.cgmautomation.model.VehicleEntry
+import org.json.JSONArray
+import org.json.JSONObject
+
+object PortalScripts {
+    const val BASE_URL = "https://vtmscgm.gujarat.gov.in/"
+    const val DEVICE_MASTER_URL = "https://vtmscgm.gujarat.gov.in/DeviceMaster/ViewDeviceList"
+    const val VEHICLE_MASTER_URL = "https://vtmscgm.gujarat.gov.in/VehicleMaster/ViewVehicleMasterList"
+
+    fun checkPageStateJs(): String = """
+        (function() {
+            var url = (window.location.href || '').toLowerCase();
+            var hasLogin = !!document.querySelector('input[type="password"], #CaptchaInputText, img[src*="Captcha"]');
+            var hasAddBtn = !!document.querySelector('a.k-grid-add');
+            var hasModal = !!document.querySelector('.k-edit-form-container');
+            var hasLoggedInMenu = !!document.querySelector('a[href*="DeviceMaster"], a[href*="VehicleMaster"], a[href*="Logout"], a[href*="LogOff"]');
+            return JSON.stringify({
+                url: url,
+                hasLogin: hasLogin,
+                hasAddBtn: hasAddBtn,
+                hasModal: hasModal,
+                hasLoggedInMenu: hasLoggedInMenu
+            });
+        })();
+    """.trimIndent()
+
+    fun clickAddNewButtonJs(): String = """
+        (function() {
+            var btn = document.querySelector('a.k-grid-add');
+            if (!btn) return JSON.stringify({ ok: false, error: 'Add button not found' });
+            btn.click();
+            return JSON.stringify({ ok: true });
+        })();
+    """.trimIndent()
+
+    fun checkDeviceModalReadyJs(): String = """
+        (function() {
+            var $ = window.jQuery;
+            if (!$) return JSON.stringify({ ready: false });
+            var el = $('#Device_Id');
+            var ready = el.length > 0 && el.is(':visible') &&
+                !!$('#ModelId').data('kendoDropDownList') &&
+                !!$('#ServiceProviderId').data('kendoDropDownList') &&
+                !!$('#ServiceProviderId1').data('kendoDropDownList');
+            return JSON.stringify({ ready: ready });
+        })();
+    """.trimIndent()
+
+    fun fillDeviceModalJs(device: DeviceEntry): String {
+        val payload = JSONObject().apply {
+            put("imei", device.imei)
+            put("iccid", device.iccid)
+            put("modelValue", device.modelValue)
+            put("typeValue", device.typeValue)
+            put("esim1Number", device.esim1Number)
+            put("esim1ProviderValue", device.esim1ProviderValue)
+            put("esim2Number", device.esim2Number)
+            put("esim2ProviderValue", device.esim2ProviderValue)
+        }.toString()
+
+        return """
+            (function() {
+                try {
+                    var cfg = $payload;
+                    var $ = window.jQuery;
+                    function setText(sel, val) {
+                        var el = document.querySelector(sel);
+                        if (!el) throw new Error('Missing input ' + sel);
+                        el.value = val;
+                        el.dispatchEvent(new Event('input', { bubbles: true }));
+                        el.dispatchEvent(new Event('change', { bubbles: true }));
+                        el.dispatchEvent(new Event('blur', { bubbles: true }));
+                    }
+                    function setDrop(sel, val) {
+                        var dd = $(sel).data('kendoDropDownList');
+                        if (!dd) throw new Error('Missing dropdown ' + sel);
+                        dd.value(String(val));
+                        dd.trigger('change');
+                        $(sel).trigger('change');
+                    }
+                    setText('#Device_Id', cfg.imei);
+                    setText('#Iccid', cfg.iccid);
+                    setDrop('#ModelId', cfg.modelValue);
+                    setDrop('#Type', cfg.typeValue);
+                    setText('#SerialNo', '');
+                    setText('#IPAddress', cfg.imei);
+                    setText('#DeviceSIMNumber', cfg.esim1Number);
+                    setDrop('#ServiceProviderId', cfg.esim1ProviderValue);
+                    setText('#DeviceSIMNumber1', cfg.esim2Number);
+                    setDrop('#ServiceProviderId1', cfg.esim2ProviderValue);
+
+                    var grid = $('.k-grid[data-role="grid"]').first().data('kendoGrid');
+                    var valid = (grid && grid.editable && grid.editable.validatable)
+                        ? grid.editable.validatable.validate() : true;
+                    return JSON.stringify({
+                        ok: !!valid && $('#Device_Id').val() === cfg.imei &&
+                            $('#Iccid').val() === cfg.iccid &&
+                            $('#IPAddress').val() === cfg.imei &&
+                            $('#DeviceSIMNumber').val() === cfg.esim1Number &&
+                            $('#DeviceSIMNumber1').val() === cfg.esim2Number &&
+                            String($('#ServiceProviderId').data('kendoDropDownList').value()) === cfg.esim1ProviderValue &&
+                            String($('#ServiceProviderId1').data('kendoDropDownList').value()) === cfg.esim2ProviderValue,
+                        valid: valid
+                    });
+                } catch (e) {
+                    return JSON.stringify({ ok: false, error: e.message || String(e) });
+                }
+            })();
+        """.trimIndent()
+    }
+
+    fun checkVehicleModalReadyJs(): String = """
+        (function() {
+            var $ = window.jQuery;
+            if (!$) return JSON.stringify({ ready: false });
+            var reg = $('#VehicleRegNo');
+            var combo = $('#DeviceSrNo').data('kendoComboBox');
+            var depot = $('#DepotId').data('kendoDropDownList');
+            var ready = reg.length > 0 && reg.is(':visible') && !!combo && !!depot &&
+                depot.dataSource.data().length > 0 &&
+                (combo.dataSource.data().length > 0 || combo.dataSource._total !== undefined);
+            if (combo && combo.dataSource.data().length === 0 && !window.__cgmComboReadStarted) {
+                window.__cgmComboReadStarted = true;
+                combo.dataSource.read();
+            }
+            return JSON.stringify({ ready: ready });
+        })();
+    """.trimIndent()
+
+    fun checkAndFillVehicleModalJs(vehicle: VehicleEntry): String {
+        val aliasesArr = JSONArray(vehicle.districtAliases)
+        val payload = JSONObject().apply {
+            put("vehicleReg", vehicle.vehicleReg)
+            put("imei", vehicle.imei)
+            put("vehicleTypeValue", vehicle.vehicleTypeValue)
+            put("makerValue", vehicle.makerValue)
+            put("fuelTypeValue", vehicle.fuelTypeValue)
+            put("serviceTypeValue", vehicle.serviceTypeValue)
+            put("districtAliases", aliasesArr)
+            put("installDate", vehicle.installDate)
+            put("installYear", vehicle.installParts.year)
+            put("installMonth", vehicle.installParts.month)
+            put("installDay", vehicle.installParts.day)
+            put("warrantyEndDate", vehicle.warrantyEndDate)
+            put("warrantyYear", vehicle.warrantyParts.year)
+            put("warrantyMonth", vehicle.warrantyParts.month)
+            put("warrantyDay", vehicle.warrantyParts.day)
+        }.toString()
+
+        return """
+            (function() {
+                try {
+                    window.__cgmComboReadStarted = false;
+                    var cfg = $payload;
+                    var $ = window.jQuery;
+
+                    // Check Device Id (#DeviceSrNo) FIRST: if not in unassigned list, stop immediately!
+                    var combo = $('#DeviceSrNo').data('kendoComboBox');
+                    if (!combo) throw new Error('Missing #DeviceSrNo ComboBox');
+                    var textField = combo.options.dataTextField || 'Text';
+                    var valueField = combo.options.dataValueField || 'Value';
+                    var items = combo.dataSource.data();
+                    var foundIdx = -1;
+                    var foundVal = '';
+                    for (var i = 0; i < items.length; i++) {
+                        if (String(items[i][textField] || '').trim() === cfg.imei) {
+                            foundIdx = i;
+                            foundVal = String(items[i][valueField] || '').trim();
+                            break;
+                        }
+                    }
+                    if (foundIdx < 0) {
+                        var cancelBtn = document.querySelector('.k-edit-form-container a.k-grid-cancel');
+                        if (cancelBtn) cancelBtn.click();
+                        return JSON.stringify({
+                            ok: false,
+                            alreadyRegistered: true,
+                            availableCount: items.length
+                        });
+                    }
+
+                    // Device is unassigned -> proceed filling Vehicle Master fields
+                    combo.select(foundIdx);
+                    combo.trigger('change');
+                    $('#DeviceSrNo').trigger('change');
+                    $('input[name="' + combo.element.attr('name') + '_input"]').val(cfg.imei).trigger('change').trigger('blur');
+
+                    var regEl = document.querySelector('#VehicleRegNo');
+                    regEl.value = cfg.vehicleReg;
+                    regEl.dispatchEvent(new Event('input', { bubbles: true }));
+                    regEl.dispatchEvent(new Event('change', { bubbles: true }));
+                    regEl.dispatchEvent(new Event('blur', { bubbles: true }));
+
+                    function setDrop(sel, val) {
+                        var dd = $(sel).data('kendoDropDownList');
+                        if (!dd) throw new Error('Missing dropdown ' + sel);
+                        dd.value(String(val));
+                        dd.trigger('change');
+                        $(sel).trigger('change');
+                    }
+                    setDrop('#BusTypeID', cfg.vehicleTypeValue);
+                    setDrop('#MakerId', cfg.makerValue);
+                    setDrop('#Fule_type_id', cfg.fuelTypeValue);
+                    setDrop('#ServiceTypeId', cfg.serviceTypeValue);
+
+                    // Resolve District (#DepotId) using aliases
+                    var depot = $('#DepotId').data('kendoDropDownList');
+                    var dTextF = depot.options.dataTextField || 'Text';
+                    var dValF = depot.options.dataValueField || 'Value';
+                    var dItems = depot.dataSource.data();
+                    var norm = function(s) { return String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, ''); };
+                    var matchedDepot = null;
+                    for (var a = 0; a < cfg.districtAliases.length && !matchedDepot; a++) {
+                        var target = cfg.districtAliases[a].toUpperCase();
+                        for (var j = 0; j < dItems.length; j++) {
+                            if (String(dItems[j][dTextF] || '').trim().toUpperCase() === target) {
+                                matchedDepot = { val: String(dItems[j][dValF]), text: String(dItems[j][dTextF]).trim() };
+                                break;
+                            }
+                        }
+                    }
+                    for (var a2 = 0; a2 < cfg.districtAliases.length && !matchedDepot; a2++) {
+                        var nTarget = norm(cfg.districtAliases[a2]);
+                        for (var j2 = 0; j2 < dItems.length; j2++) {
+                            if (norm(dItems[j2][dTextF]) === nTarget) {
+                                matchedDepot = { val: String(dItems[j2][dValF]), text: String(dItems[j2][dTextF]).trim() };
+                                break;
+                            }
+                        }
+                    }
+                    if (!matchedDepot) {
+                        throw new Error('District not found in dropdown for aliases ' + JSON.stringify(cfg.districtAliases));
+                    }
+                    setDrop('#DepotId', matchedDepot.val);
+
+                    function setDate(sel, y, m, d, expectedStr) {
+                        var picker = $(sel).data('kendoDatePicker');
+                        if (!picker) throw new Error('Missing datepicker ' + sel);
+                        picker.value(new Date(y, m - 1, d));
+                        picker.trigger('change');
+                        $(sel).trigger('change').trigger('blur');
+                        if (String($(sel).val() || '').trim() !== expectedStr) {
+                            throw new Error('Date mismatch on ' + sel + ': ' + $(sel).val());
+                        }
+                    }
+                    setDate('#InstallDate', cfg.installYear, cfg.installMonth, cfg.installDay, cfg.installDate);
+                    setDate('#WarrantyEndDate', cfg.warrantyYear, cfg.warrantyMonth, cfg.warrantyDay, cfg.warrantyEndDate);
+
+                    var grid = $('.k-grid[data-role="grid"]').first().data('kendoGrid');
+                    var valid = (grid && grid.editable && grid.editable.validatable)
+                        ? grid.editable.validatable.validate() : true;
+
+                    return JSON.stringify({
+                        ok: !!valid && $('#VehicleRegNo').val() === cfg.vehicleReg &&
+                            String(combo.value()) === foundVal,
+                        district: matchedDepot.text,
+                        valid: valid
+                    });
+                } catch (e) {
+                    return JSON.stringify({ ok: false, error: e.message || String(e) });
+                }
+            })();
+        """.trimIndent()
+    }
+
+    fun clickSubmitJs(): String = """
+        (function() {
+            var btn = document.querySelector('.k-edit-form-container a.k-grid-update');
+            if (!btn) return JSON.stringify({ ok: false, error: 'Submit button not found' });
+            btn.click();
+            return JSON.stringify({ ok: true });
+        })();
+    """.trimIndent()
+
+    fun clickCancelJs(): String = """
+        (function() {
+            var btn = document.querySelector('.k-edit-form-container a.k-grid-cancel');
+            if (btn) btn.click();
+            return JSON.stringify({ ok: true });
+        })();
+    """.trimIndent()
+
+    fun checkModalStatusJs(): String = """
+        (function() {
+            var modal = document.querySelector('.k-edit-form-container');
+            if (!modal) return JSON.stringify({ open: false, errors: [] });
+            var $ = window.jQuery;
+            var errs = [];
+            if ($) {
+                $('.k-edit-form-container .validation-summary-errors li, .k-edit-form-container .field-validation-error, .k-edit-form-container .k-tooltip-validation')
+                    .each(function(_, el) {
+                        var t = $(el).text().trim();
+                        if (t) errs.push(t);
+                    });
+            }
+            return JSON.stringify({ open: true, errors: errs });
+        })();
+    """.trimIndent()
+}

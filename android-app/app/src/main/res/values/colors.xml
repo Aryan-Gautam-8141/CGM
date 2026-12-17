@@ -1,0 +1,13 @@
+<resources>
+    <color name="cgm_primary">#0B57D0</color>
+    <color name="cgm_on_primary">#FFFFFF</color>
+    <color name="cgm_primary_container">#D3E3FD</color>
+    <color name="cgm_surface">#F8FAFD</color>
+    <color name="cgm_card">#FFFFFF</color>
+    <color name="cgm_outline">#D7DEE8</color>
+    <color name="cgm_text">#1A1C1E</color>
+    <color name="cgm_muted">#5F6368</color>
+    <color name="cgm_success">#137333</color>
+    <color name="cgm_warning">#B06000</color>
+    <color name="cgm_error">#C5221F</color>
+</resources>

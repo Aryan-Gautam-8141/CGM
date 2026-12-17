@@ -8,6 +8,7 @@
     "device": "node device_automation.js",
     "vehicle": "node vehicle_automation.js",
     "full": "node cgm_automation.js",
+    "bridge": "node pc_bridge.js",
     "auto": "node cgm_automation.js --auto-submit",
     "test": "node --test test_parser.js"
   },

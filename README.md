@@ -15,5 +15,10 @@ Automates **Masters → Device Masters (`Add device`)** and **Masters → Vehicl
 - **Device Masters only:** `npm run device`
 - **Vehicle Master only:** Double-click [run_vehicle.bat](run_vehicle.bat) (or `npm run vehicle`)
 - **Auto-submit without confirmation pauses:** `npm run auto`
+- **PC Wi-Fi Bridge (for Android APK):** Double-click [run_bridge.bat](run_bridge.bat) (or `npm run bridge`)
+
+## Android App (`android-app/`)
+- Includes a built-in `WebView` browser mode (runs directly on the phone) and a PC Wi-Fi Bridge mode (`pc_bridge.js`).
+- Build APK locally with `./gradlew assembleDebug` inside `android-app/` (outputs `app/build/outputs/apk/debug/app-debug.apk`).
 
 Audit logs are saved to `results.csv` and `vehicle_results.csv`.
