@@ -15,6 +15,48 @@
         app:title="CGM VTMS Automation"
         app:titleTextColor="@color/cgm_on_primary" />
 
+    <com.google.android.material.card.MaterialCardView
+        android:id="@+id/persistentAlertBanner"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginHorizontal="8dp"
+        android:layout_marginTop="6dp"
+        android:layout_marginBottom="4dp"
+        android:visibility="gone"
+        app:cardBackgroundColor="#FFF3E0"
+        app:cardCornerRadius="8dp"
+        app:cardElevation="2dp"
+        app:strokeColor="@color/cgm_error"
+        app:strokeWidth="1.5dp">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:paddingHorizontal="12dp"
+            android:paddingVertical="8dp">
+
+            <TextView
+                android:id="@+id/tvPersistentAlertTitle"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Already Added Notification"
+                android:textColor="@color/cgm_error"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/tvPersistentAlertBody"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:maxLines="6"
+                android:scrollbars="vertical"
+                android:textColor="@color/cgm_text"
+                android:textSize="12sp" />
+        </LinearLayout>
+    </com.google.android.material.card.MaterialCardView>
+
     <FrameLayout
         android:id="@+id/contentContainer"
         android:layout_width="match_parent"

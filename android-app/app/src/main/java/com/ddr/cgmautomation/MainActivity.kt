@@ -1,10 +1,15 @@
 package com.ddr.cgmautomation
 
+import android.Manifest
 import android.annotation.SuppressLint
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -23,6 +28,10 @@ import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.ddr.cgmautomation.browser.PortalScripts
@@ -38,6 +47,9 @@ import com.ddr.cgmautomation.storage.AppPrefs
 import com.ddr.cgmautomation.update.UpdateInfo
 import com.ddr.cgmautomation.update.UpdateManager
 import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
@@ -75,6 +87,13 @@ class MainActivity : AppCompatActivity() {
     private var submitModalClosedAtMs: Long = 0L
     private var lastJsAlert: String = ""
     private var activePollRunnable: Runnable? = null
+    private val persistentAlertItems: MutableList<String> = mutableListOf()
+    private var nextPersistentNotifId: Int = 2001
+
+    companion object {
+        private const val ALERT_CHANNEL_ID = "cgm_already_added_alerts"
+        private const val REQ_POST_NOTIFICATIONS = 1001
+    }
     private val keepAliveRunnable = object : Runnable {
         override fun run() {
             binding.webView.evaluateJavascript(PortalScripts.keepSessionAliveJs(), null)
@@ -87,6 +106,8 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
+        ensureAlertNotificationChannel()
+        requestNotificationPermissionIfNeeded()
 
         ViewCompat.setOnApplyWindowInsetsListener(binding.root) { v, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
@@ -471,6 +492,10 @@ class MainActivity : AppCompatActivity() {
                     if (r.ok) {
                         val isAlreadyAdded = r.status == "ALREADY_EXISTS"
                         if (isAlreadyAdded) {
+                            showPersistentAlreadyAddedBanner(
+                                "Device Already Added",
+                                "IMEI ${next.imei}: ${r.message}"
+                            )
                             Toast.makeText(
                                 this,
                                 "Notice: Device ${next.imei} is already added in Device Masters!",
@@ -530,8 +555,20 @@ class MainActivity : AppCompatActivity() {
                     refreshAuditLogs()
                     setLastStatus("PC Vehicle ${entry.vehicleReg}: ${r.status} — ${r.message}")
                     if (r.status == "ALREADY_REGISTERED") {
+                        showPersistentAlreadyAddedBanner(
+                            "Vehicle Already Registered",
+                            "${entry.vehicleReg} (IMEI ${entry.imei}): ${r.message}"
+                        )
                         showErrorDialog("Vehicle Already Registered", r.message)
                     } else if (!r.ok) {
+                        if (r.message.contains("already", ignoreCase = true) ||
+                            r.message.contains("mapped", ignoreCase = true)
+                        ) {
+                            showPersistentAlreadyAddedBanner(
+                                "Vehicle Already Added",
+                                "${entry.vehicleReg} (IMEI ${entry.imei}): ${r.message}"
+                            )
+                        }
                         showErrorDialog("PC Vehicle Error", r.message)
                     } else {
                         Toast.makeText(this, "PC Vehicle ${entry.vehicleReg}: ${r.status}", Toast.LENGTH_LONG).show()
@@ -720,21 +757,50 @@ class MainActivity : AppCompatActivity() {
             WorkflowState.WAIT_DEVICE_REVIEW -> {
                 // Detect if user manually tapped Submit or Cancel directly inside the WebView
                 evalJs(PortalScripts.checkModalStatusJs()) { json ->
-                    if (!json.optBoolean("open", true)) {
-                        val msg = lastJsAlert.ifEmpty { "Submitted from browser" }
-                        when {
-                            msg.contains("sim no", ignoreCase = true) ||
-                                msg.contains("could not", ignoreCase = true) ||
-                                msg.contains("try again", ignoreCase = true) -> {
-                                onDeviceSubmitError(msg)
-                            }
-                            msg.contains("already exists", ignoreCase = true) -> {
-                                onDeviceStepCompleted("ALREADY_EXISTS", msg)
-                            }
-                            else -> onDeviceStepCompleted("SUBMITTED", msg)
+                    val submitState = json.optJSONObject("submitState")
+                    val dataCode = submitState?.optString("dataCode", "") ?: ""
+                    val serverErr = submitState?.optString("errors", "") ?: ""
+                    val httpErr = submitState?.optString("httpError", "") ?: ""
+                    val sessionExpired = submitState?.optBoolean("sessionExpired", false) == true
+                    val alertLower = lastJsAlert.lowercase()
+
+                    when {
+                        sessionExpired -> {
+                            updateBrowserStatus("Session expired — please log in & solve CAPTCHA.")
+                            binding.webView.loadUrl(PortalScripts.BASE_URL)
+                            enterState(WorkflowState.WAIT_LOGIN_FOR_DEVICE)
                         }
-                    } else {
-                        scheduleNextPoll(250L)
+                        httpErr.isNotEmpty() || (serverErr.isNotEmpty() && serverErr != "null") -> {
+                            onDeviceSubmitError("Server error: ${httpErr.ifEmpty { serverErr }}")
+                        }
+                        dataCode == "5" || alertLower.contains("sim no") -> {
+                            val msg = lastJsAlert.ifEmpty { "Device SIM no already exists." }
+                            evalJs(PortalScripts.clickCancelJs()) { onDeviceSubmitError(msg) }
+                        }
+                        dataCode == "3" || dataCode == "0" || alertLower.contains("could not") || alertLower.contains("try again") -> {
+                            val msg = lastJsAlert.ifEmpty { "Device could not be inserted." }
+                            evalJs(PortalScripts.clickCancelJs()) { onDeviceSubmitError(msg) }
+                        }
+                        dataCode == "2" || alertLower.contains("already exists") -> {
+                            val alertMsg = lastJsAlert.ifEmpty { "Device already exists." }
+                            evalJs(PortalScripts.clickCancelJs()) {
+                                onDeviceStepCompleted("ALREADY_EXISTS", alertMsg)
+                            }
+                        }
+                        dataCode == "1" -> {
+                            onDeviceStepCompleted("SUBMITTED", lastJsAlert.ifEmpty { "Device inserted successfully." })
+                        }
+                        !json.optBoolean("open", true) -> {
+                            val msg = lastJsAlert.ifEmpty { "Submitted from browser" }
+                            when {
+                                msg.contains("sim no", ignoreCase = true) ||
+                                    msg.contains("could not", ignoreCase = true) ||
+                                    msg.contains("try again", ignoreCase = true) -> onDeviceSubmitError(msg)
+                                msg.contains("already exists", ignoreCase = true) -> onDeviceStepCompleted("ALREADY_EXISTS", msg)
+                                else -> onDeviceStepCompleted("SUBMITTED", msg)
+                            }
+                        }
+                        else -> scheduleNextPoll(250L)
                     }
                 }
             }
@@ -844,6 +910,7 @@ class MainActivity : AppCompatActivity() {
                             refreshAuditLogs()
                             updateBrowserStatus("Already Registered: ${dev.imei}")
                             setLastStatus(msg)
+                            showPersistentAlreadyAddedBanner("Vehicle Already Registered", msg)
                             showErrorDialog("Vehicle Already Registered", msg)
                             return@evalJs
                         }
@@ -895,17 +962,48 @@ class MainActivity : AppCompatActivity() {
                     return
                 }
                 evalJs(PortalScripts.checkModalStatusJs()) { json ->
-                    if (!json.optBoolean("open", true)) {
-                        val msg = lastJsAlert.ifEmpty { "Submitted from browser" }
-                        if (msg.contains("already", ignoreCase = true) || msg.contains("mapped", ignoreCase = true)) {
-                            onVehicleAlertFailure(msg)
-                        } else if (msg.contains("wrong", ignoreCase = true) || msg.contains("reason", ignoreCase = true)) {
-                            onVehicleSubmitError(msg)
-                        } else {
-                            onVehicleStepCompleted("SUBMITTED", msg)
+                    val submitState = json.optJSONObject("submitState")
+                    val dataCode = submitState?.optString("dataCode", "") ?: ""
+                    val serverErr = submitState?.optString("errors", "") ?: ""
+                    val httpErr = submitState?.optString("httpError", "") ?: ""
+                    val sessionExpired = submitState?.optBoolean("sessionExpired", false) == true
+                    val alertLower = lastJsAlert.lowercase()
+
+                    when {
+                        sessionExpired -> {
+                            updateBrowserStatus("Session expired — please log in & solve CAPTCHA.")
+                            binding.webView.loadUrl(PortalScripts.BASE_URL)
+                            enterState(WorkflowState.WAIT_LOGIN_FOR_VEHICLE)
                         }
-                    } else {
-                        scheduleNextPoll(250L)
+                        httpErr.isNotEmpty() || (serverErr.isNotEmpty() && serverErr != "null") -> {
+                            onVehicleSubmitError("Server error: ${httpErr.ifEmpty { serverErr }}")
+                        }
+                        dataCode == "2" || dataCode == "4" ||
+                            alertLower.contains("already") || alertLower.contains("mapped") || alertLower.contains("used") -> {
+                            val alertMsg = lastJsAlert.ifEmpty {
+                                if (dataCode == "4") "DeviceId Already Mapped with other Vehicle" else "Vehicle already exists."
+                            }
+                            evalJs(PortalScripts.clickCancelJs()) { onVehicleAlertFailure(alertMsg) }
+                        }
+                        dataCode == "5" || dataCode == "3" || dataCode == "0" ||
+                            alertLower.contains("wrong") || alertLower.contains("reason") || alertLower.contains("try after") -> {
+                            val errMsg = lastJsAlert.ifEmpty { "Vehicle submission failed (code $dataCode)." }
+                            evalJs(PortalScripts.clickCancelJs()) { onVehicleSubmitError(errMsg) }
+                        }
+                        dataCode == "1" -> {
+                            onVehicleStepCompleted("SUBMITTED", lastJsAlert.ifEmpty { "Vehicle inserted successfully." })
+                        }
+                        !json.optBoolean("open", true) -> {
+                            val msg = lastJsAlert.ifEmpty { "Submitted from browser" }
+                            if (msg.contains("already", ignoreCase = true) || msg.contains("mapped", ignoreCase = true) || msg.contains("used", ignoreCase = true)) {
+                                onVehicleAlertFailure(msg)
+                            } else if (msg.contains("wrong", ignoreCase = true) || msg.contains("reason", ignoreCase = true) || msg.contains("try after", ignoreCase = true)) {
+                                onVehicleSubmitError(msg)
+                            } else {
+                                onVehicleStepCompleted("SUBMITTED", msg)
+                            }
+                        }
+                        else -> scheduleNextPoll(250L)
                     }
                 }
             }
@@ -1004,9 +1102,15 @@ class MainActivity : AppCompatActivity() {
 
             when {
                 url.contains(targetFragment) && hasAdd -> {
-                    evalJs(PortalScripts.clickAddNewButtonJs()) {
-                        updateBrowserStatus(statusWhenReady)
-                        enterState(nextModalState)
+                    evalJs(PortalScripts.clickAddNewButtonJs()) { res ->
+                        if (res.optBoolean("pendingClose", false)) {
+                            scheduleNextPoll(40L)
+                        } else if (!res.optBoolean("ok", true)) {
+                            scheduleNextPoll(100L)
+                        } else {
+                            updateBrowserStatus(statusWhenReady)
+                            enterState(nextModalState)
+                        }
                     }
                 }
                 hasLoggedInMenu && !url.contains(targetFragment) -> {
@@ -1078,6 +1182,7 @@ class MainActivity : AppCompatActivity() {
         activePollRunnable?.let { handler.removeCallbacks(it) }
         binding.reviewActionBar.visibility = View.GONE
         workflowState = WorkflowState.IDLE
+        lastJsAlert = ""
 
         val dev = currentDevice ?: return
         prefs.appendLog("PHONE DEVICE", dev.imei, status, note)
@@ -1086,6 +1191,10 @@ class MainActivity : AppCompatActivity() {
 
         val isAlreadyAdded = status == "ALREADY_EXISTS"
         if (isAlreadyAdded) {
+            showPersistentAlreadyAddedBanner(
+                "Device Already Added",
+                "IMEI ${dev.imei} — $note"
+            )
             Toast.makeText(
                 this,
                 "Notice: Device ${dev.imei} is already added in Device Masters!",
@@ -1145,6 +1254,7 @@ class MainActivity : AppCompatActivity() {
             refreshAuditLogs()
             updateBrowserStatus("Already Registered: ${vehicle.imei}")
             setLastStatus(msg)
+            showPersistentAlreadyAddedBanner("Vehicle Already Registered", msg)
             showErrorDialog("Vehicle Already Registered", msg)
             return
         }
@@ -1204,6 +1314,10 @@ class MainActivity : AppCompatActivity() {
         refreshAuditLogs()
         setLastStatus("Vehicle ${v.vehicleReg}: $alertMsg")
         updateBrowserStatus("Vehicle warning: $alertMsg")
+        showPersistentAlreadyAddedBanner(
+            "Vehicle Already Added",
+            "${v.vehicleReg} (IMEI ${v.imei}): $alertMsg"
+        )
         showErrorDialog("Vehicle Already Registered", alertMsg)
     }
 
@@ -1211,6 +1325,7 @@ class MainActivity : AppCompatActivity() {
         activePollRunnable?.let { handler.removeCallbacks(it) }
         binding.reviewActionBar.visibility = View.GONE
         workflowState = WorkflowState.IDLE
+        lastJsAlert = ""
 
         val v = currentVehicle ?: return
         prefs.appendLog("PHONE VEHICLE", "${v.vehicleReg} (${v.imei})", status, note)
@@ -1223,8 +1338,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun getAppVersionName(): String {
         return runCatching {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.5.0"
-        }.getOrDefault("1.5.0")
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.9.0"
+        }.getOrDefault("1.9.0")
     }
 
     private fun checkForUpdatesFromUi() {
@@ -1316,6 +1431,61 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshAuditLogs() {
         binding.tvAuditLogs.text = prefs.formatLogsText()
+    }
+
+    private fun ensureAlertNotificationChannel() {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        val channel = NotificationChannel(
+            ALERT_CHANNEL_ID,
+            "Already Added Alerts",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = "Persistent notifications when a device or vehicle is already registered in CGM."
+        }
+        nm.createNotificationChannel(channel)
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    private fun showPersistentAlreadyAddedBanner(title: String, detail: String) {
+        val ts = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+        val entry = "[$ts] $title: $detail"
+        if (persistentAlertItems.firstOrNull()?.endsWith("$title: $detail") != true) {
+            persistentAlertItems.add(0, entry)
+        }
+        if (persistentAlertItems.size > 10) {
+            persistentAlertItems.subList(10, persistentAlertItems.size).clear()
+        }
+        binding.tvPersistentAlertTitle.text = if (persistentAlertItems.size == 1) {
+            "Notice: Already Added in CGM"
+        } else {
+            "Notices: Already Added in CGM (${persistentAlertItems.size})"
+        }
+        binding.tvPersistentAlertBody.text = persistentAlertItems.joinToString("\n")
+        binding.persistentAlertBanner.visibility = View.VISIBLE
+
+        val canNotify = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        if (canNotify) {
+            runCatching {
+                val notification = NotificationCompat.Builder(this, ALERT_CHANNEL_ID)
+                    .setSmallIcon(android.R.drawable.stat_sys_warning)
+                    .setContentTitle(title)
+                    .setContentText(detail)
+                    .setStyle(NotificationCompat.BigTextStyle().bigText(detail))
+                    .setPriority(NotificationCompat.PRIORITY_HIGH)
+                    .setOngoing(true)
+                    .setAutoCancel(false)
+                    .build()
+                NotificationManagerCompat.from(this).notify(nextPersistentNotifId++, notification)
+            }
+        }
     }
 
     private fun showErrorDialog(title: String, message: String) {

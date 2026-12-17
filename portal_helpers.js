@@ -407,61 +407,84 @@ async function submitOpenModal(page) {
   try {
     await page.evaluate(() => {
       const $ = window.jQuery;
-      $("#InstallDate, #WarrantyEndDate").removeAttr("data-val-date");
+      $(".k-edit-form-container [data-val-date]").removeAttr("data-val-date");
       $(".k-edit-form-container a.k-grid-update").prop("disabled", false).removeClass("k-state-disabled");
-      const grid = $(".k-grid[data-role='grid']").first().data("kendoGrid");
+      const grid =
+        $("#devicemasters_grid").data("kendoGrid") ||
+        $("#bus").data("kendoGrid") ||
+        $(".k-grid[data-role='grid']").first().data("kendoGrid");
+      const model = grid && grid.editable && grid.editable.options ? grid.editable.options.model : null;
+      if (model) {
+        model.dirty = true;
+      }
       window.__cgmSubmitState = { done: false, dataCode: null, errors: null, httpError: null };
       if (grid && grid.dataSource) {
-        grid.dataSource.one("requestEnd", (e) => {
-          if (e.type === "create" || e.type === "update") {
-            const resp = e.response || {};
-            const code = resp.Data && resp.Data.length ? resp.Data[0] : null;
-            window.__cgmSubmitState = {
-              done: true,
-              dataCode: code !== null && code !== undefined ? String(code) : null,
-              errors: resp.Errors ? JSON.stringify(resp.Errors) : null,
-              httpError: null,
-            };
+        const ds = grid.dataSource;
+        if (window.__cgmOnReqEnd && typeof ds.unbind === "function") ds.unbind("requestEnd", window.__cgmOnReqEnd);
+        if (window.__cgmOnReqErr && typeof ds.unbind === "function") ds.unbind("error", window.__cgmOnReqErr);
+        window.__cgmOnReqEnd = (e) => {
+          if (!e || (e.type !== "create" && e.type !== "update")) return;
+          if (typeof ds.unbind === "function") {
+            ds.unbind("requestEnd", window.__cgmOnReqEnd);
+            ds.unbind("error", window.__cgmOnReqErr);
           }
-        });
-        grid.dataSource.one("error", (e) => {
+          const resp = e.response || {};
+          const code = resp.Data && resp.Data.length ? resp.Data[0] : null;
+          const hasErrObj =
+            resp.Errors && (typeof resp.Errors !== "object" || Object.keys(resp.Errors).length > 0);
+          window.__cgmSubmitState = {
+            done: true,
+            dataCode: code !== null && code !== undefined ? String(code) : null,
+            errors: hasErrObj ? JSON.stringify(resp.Errors) : null,
+            httpError: null,
+          };
+        };
+        window.__cgmOnReqErr = (e) => {
           const xhr = (e && e.xhr) || {};
+          if (typeof ds.unbind === "function") {
+            ds.unbind("requestEnd", window.__cgmOnReqEnd);
+            ds.unbind("error", window.__cgmOnReqErr);
+          }
           window.__cgmSubmitState = {
             done: true,
             dataCode: null,
             errors: null,
             httpError: `HTTP ${xhr.status || "error"} ${e.errorThrown || ""}`,
           };
-        });
+        };
+        ds.bind("requestEnd", window.__cgmOnReqEnd);
+        ds.bind("error", window.__cgmOnReqErr);
       }
     });
 
     await page.locator(".k-edit-form-container a.k-grid-update").click();
 
-    const modal = page.locator(".k-edit-form-container");
-    const closed = await modal
-      .waitFor({ state: "detached", timeout: 20000 })
-      .then(() => true)
-      .catch(() => false);
-
-    await page.waitForTimeout(150);
-    const submitState = await page.evaluate(() => window.__cgmSubmitState || null).catch(() => null);
-
+    let submitState = null;
+    let closed = false;
+    const deadline = Date.now() + 20000;
+    while (Date.now() < deadline) {
+      const snap = await page
+        .evaluate(() => ({
+          open: !!document.querySelector(".k-edit-form-container"),
+          submitState: window.__cgmSubmitState || null,
+        }))
+        .catch(() => ({ open: false, submitState: null }));
+      submitState = snap.submitState;
+      closed = !snap.open;
+      if (submitState?.done || closed || alertMessage) {
+        if (!closed && alertMessage) {
+          await page.waitForTimeout(100);
+        }
+        break;
+      }
+      await page.waitForTimeout(60);
+    }
     if (!closed) {
-      const serverErrors = await page.evaluate(() => {
-        const $ = window.jQuery;
-        const msgs = [];
-        $(
-          ".k-edit-form-container .validation-summary-errors li, .k-edit-form-container .field-validation-error, .k-edit-form-container .k-tooltip-validation"
-        ).each((_, el) => {
-          const t = $(el).text().trim();
-          if (t) msgs.push(t);
-        });
-        return msgs;
-      });
-      throw new Error(
-        `Submit did not close modal. Alert="${alertMessage}", State=${JSON.stringify(submitState)}, Errors=${JSON.stringify(serverErrors)}`
-      );
+      await page.waitForTimeout(150);
+      submitState = await page.evaluate(() => window.__cgmSubmitState || null).catch(() => submitState);
+      closed = await page
+        .evaluate(() => !document.querySelector(".k-edit-form-container"))
+        .catch(() => closed);
     }
 
     const code = submitState?.dataCode;
@@ -487,6 +510,23 @@ async function submitOpenModal(page) {
       if (code === "5" || code === "3" || code === "0" || /wrong|reason|try after/i.test(alertMessage)) {
         throw new Error(alertMessage || `Vehicle submission failed (code ${code})`);
       }
+    }
+
+    if (!closed && code !== "1") {
+      const serverErrors = await page.evaluate(() => {
+        const $ = window.jQuery;
+        const msgs = [];
+        $(
+          ".k-edit-form-container .validation-summary-errors li, .k-edit-form-container .field-validation-error, .k-edit-form-container .k-tooltip-validation"
+        ).each((_, el) => {
+          const t = $(el).text().trim();
+          if (t) msgs.push(t);
+        });
+        return msgs;
+      });
+      throw new Error(
+        `Submit did not close modal. Alert="${alertMessage}", State=${JSON.stringify(submitState)}, Errors=${JSON.stringify(serverErrors)}`
+      );
     }
 
     return alertMessage || "Submitted";
