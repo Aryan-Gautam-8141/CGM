@@ -69,6 +69,7 @@ class MainActivity : AppCompatActivity() {
     private var currentDevice: DeviceEntry? = null
     private var currentVehicle: VehicleEntry? = null
     private var vehicleModalPrefilled: Boolean = false
+    private var pendingVehiclePromptTitle: String = "Add Vehicle"
     private var pendingVehiclePromptNote: String = ""
     private var stateStartMs: Long = 0L
     private var submitModalClosedAtMs: Long = 0L
@@ -232,6 +233,7 @@ class MainActivity : AppCompatActivity() {
 
         val refreshInputPreview = {
             updateParsedPreview(binding.etGpsBullInput.text?.toString().orEmpty())
+            updateVehicleSectionPreview(binding.etVehicleRegMain.text?.toString().orEmpty())
         }
         binding.etGpsBullInput.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
@@ -375,6 +377,27 @@ class MainActivity : AppCompatActivity() {
             }
     }
 
+    private fun updateVehicleSectionPreview(rawReg: String) {
+        val trimmed = rawReg.trim()
+        if (trimmed.isEmpty()) {
+            binding.tvVehicleSectionPreview.setTextColor(getColor(R.color.cgm_muted))
+            binding.tvVehicleSectionPreview.text = "Vehicle section empty — you will be asked after adding device."
+            return
+        }
+        runCatching {
+            val reg = GpsBullParser.normalizeVehicleReg(trimmed)
+            val info = rtoMapping.resolveFromReg(reg)
+            val dates = GpsBullParser.computeInstallAndWarrantyDates()
+            "$reg -> ${info.rtoCode} (${info.district}) | ${dates.installDate} -> ${dates.warrantyEndDate}"
+        }.onSuccess { text ->
+            binding.tvVehicleSectionPreview.setTextColor(getColor(R.color.cgm_primary))
+            binding.tvVehicleSectionPreview.text = text
+        }.onFailure { err ->
+            binding.tvVehicleSectionPreview.setTextColor(getColor(R.color.cgm_error))
+            binding.tvVehicleSectionPreview.text = err.message ?: "Invalid Vehicle Reg"
+        }
+    }
+
     private fun startDeviceToVehicleWorkflow() {
         val rawText = binding.etGpsBullInput.text?.toString().orEmpty()
         val parsed = runCatching { GpsBullParser.parseDevices(rawText) }
@@ -446,14 +469,32 @@ class MainActivity : AppCompatActivity() {
                     setLastStatus("PC Device ${next.imei}: ${r.status} — ${r.message}")
 
                     if (r.ok) {
+                        val isAlreadyAdded = r.status == "ALREADY_EXISTS"
+                        if (isAlreadyAdded) {
+                            Toast.makeText(
+                                this,
+                                "Notice: Device ${next.imei} is already added in Device Masters!",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
                         if (next.vehicleReg.isNotEmpty()) {
-                            submitPcVehicle(next.vehicleReg, next.imei)
+                            if (isAlreadyAdded) {
+                                AlertDialog.Builder(this)
+                                    .setTitle("Device Already Added")
+                                    .setMessage("Device ${next.imei} is already added in Device Masters.\n\nContinue to Vehicle Master for ${next.vehicleReg}?")
+                                    .setPositiveButton("Continue") { _, _ -> submitPcVehicle(next.vehicleReg, next.imei) }
+                                    .setNegativeButton("Stop", null)
+                                    .show()
+                            } else {
+                                submitPcVehicle(next.vehicleReg, next.imei)
+                            }
                         } else {
                             showVehicleRegDialog(
                                 prefillImei = next.imei,
                                 allowEditImei = false,
-                                headerNote = if (r.status == "ALREADY_EXISTS") {
-                                    "Device ${next.imei} already exists in Device Masters. Enter Vehicle Reg No to continue:"
+                                title = if (isAlreadyAdded) "Device Already Added — Add Vehicle" else "Add Vehicle",
+                                headerNote = if (isAlreadyAdded) {
+                                    "Device ${next.imei} is already added in Device Masters.\nEnter Vehicle Reg No to continue:"
                                 } else {
                                     "Device ${next.imei} ready (${r.status}). Enter Vehicle Reg No:"
                                 }
@@ -527,7 +568,12 @@ class MainActivity : AppCompatActivity() {
         navigateOrReuse(PortalScripts.VEHICLE_MASTER_URL, "/vehiclemaster/viewvehiclemasterlist", WorkflowState.WAIT_LOGIN_FOR_VEHICLE)
     }
 
-    private fun showVehicleRegDialog(prefillImei: String, allowEditImei: Boolean, headerNote: String) {
+    private fun showVehicleRegDialog(
+        prefillImei: String,
+        allowEditImei: Boolean,
+        headerNote: String,
+        title: String = "Add Vehicle"
+    ) {
         val dialogBinding = DialogVehicleRegBinding.inflate(LayoutInflater.from(this))
         dialogBinding.tvDialogInfo.text = headerNote
 
@@ -560,7 +606,7 @@ class MainActivity : AppCompatActivity() {
         })
 
         AlertDialog.Builder(this)
-            .setTitle("Add Vehicle")
+            .setTitle(title)
             .setView(dialogBinding.root)
             .setCancelable(false)
             .setPositiveButton("Continue") { _, _ ->
@@ -761,7 +807,12 @@ class MainActivity : AppCompatActivity() {
                         vehicleModalPrefilled = true
                         workflowState = WorkflowState.IDLE
                         updateBrowserStatus("Fixed fields & IMEI ${dev.imei} pre-filled! Enter Vehicle Reg No.")
-                        showVehicleRegDialog(prefillImei = dev.imei, allowEditImei = false, headerNote = pendingVehiclePromptNote)
+                        showVehicleRegDialog(
+                            prefillImei = dev.imei,
+                            allowEditImei = false,
+                            title = pendingVehiclePromptTitle,
+                            headerNote = pendingVehiclePromptNote
+                        )
                     }
                 }
             }
@@ -925,16 +976,42 @@ class MainActivity : AppCompatActivity() {
         refreshAuditLogs()
         setLastStatus("Device ${dev.imei}: $status — $note")
 
+        val isAlreadyAdded = status == "ALREADY_EXISTS"
+        if (isAlreadyAdded) {
+            Toast.makeText(
+                this,
+                "Notice: Device ${dev.imei} is already added in Device Masters!",
+                Toast.LENGTH_LONG
+            ).show()
+            updateBrowserStatus("Notice: Device ${dev.imei} is already added!")
+        }
+
         if (dev.vehicleReg.isNotEmpty()) {
-            startPhoneVehicleStep(dev.vehicleReg, dev.imei)
+            if (isAlreadyAdded) {
+                AlertDialog.Builder(this)
+                    .setTitle("Device Already Added")
+                    .setMessage("Device ${dev.imei} is already added in Device Masters.\n\nContinue to Vehicle Master for ${dev.vehicleReg}?")
+                    .setPositiveButton("Continue") { _, _ -> startPhoneVehicleStep(dev.vehicleReg, dev.imei) }
+                    .setNegativeButton("Stop", null)
+                    .show()
+            } else {
+                startPhoneVehicleStep(dev.vehicleReg, dev.imei)
+            }
         } else {
-            pendingVehiclePromptNote = if (status == "ALREADY_EXISTS") {
-                "Device ${dev.imei} already exists in Device Masters.\nFixed Vehicle fields are pre-filled — enter Vehicle Reg No:"
+            pendingVehiclePromptTitle = if (isAlreadyAdded) "Device Already Added — Add Vehicle" else "Add Vehicle"
+            pendingVehiclePromptNote = if (isAlreadyAdded) {
+                "Device ${dev.imei} is already added in Device Masters.\nFixed Vehicle fields are pre-filled — enter Vehicle Reg No:"
             } else {
                 "Device ${dev.imei} submitted!\nFixed Vehicle fields are pre-filled — enter Vehicle Reg No:"
             }
             vehicleModalPrefilled = false
-            updateBrowserStatus("Opening Vehicle Master to prefill for ${dev.imei}...")
+            updateBrowserStatus(
+                if (isAlreadyAdded) {
+                    "Device ${dev.imei} already added! Pre-filling Vehicle Master..."
+                } else {
+                    "Opening Vehicle Master to prefill for ${dev.imei}..."
+                }
+            )
             navigateOrReuse(PortalScripts.VEHICLE_MASTER_URL, "/vehiclemaster/viewvehiclemasterlist", WorkflowState.PREFILL_VEHICLE_LOGIN)
         }
     }
