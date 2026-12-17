@@ -104,6 +104,10 @@ class MainActivity : AppCompatActivity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 CookieManager.getInstance().flush()
+                if (workflowState == WorkflowState.WAIT_LOGIN_FOR_DEVICE || workflowState == WorkflowState.WAIT_LOGIN_FOR_VEHICLE) {
+                    activePollRunnable?.let { handler.removeCallbacks(it) }
+                    handler.post { pollWorkflowStep() }
+                }
             }
         }
 
@@ -444,9 +448,7 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     prefillImei
                 }
-                if (runMode == RunMode.PC_BRIDGE && !allowEditImei) {
-                    submitPcVehicle(reg, imei)
-                } else if (runMode == RunMode.PC_BRIDGE && allowEditImei) {
+                if (runMode == RunMode.PC_BRIDGE) {
                     submitPcVehicle(reg, imei)
                 } else {
                     startPhoneVehicleStep(reg, imei)
@@ -466,7 +468,7 @@ class MainActivity : AppCompatActivity() {
         activePollRunnable?.let { handler.removeCallbacks(it) }
         workflowState = newState
         stateStartMs = System.currentTimeMillis()
-        scheduleNextPoll(350L)
+        scheduleNextPoll(100L)
     }
 
     private fun scheduleNextPoll(delayMs: Long) {
@@ -506,13 +508,13 @@ class MainActivity : AppCompatActivity() {
                         }
                         hasLoggedInMenu && !url.contains("/devicemaster/viewdevicelist") -> {
                             binding.webView.loadUrl(PortalScripts.DEVICE_MASTER_URL)
-                            scheduleNextPoll(800L)
+                            scheduleNextPoll(400L)
                         }
                         hasLogin -> {
                             updateBrowserStatus("Please enter credentials + CAPTCHA and tap Login.")
-                            scheduleNextPoll(1000L)
+                            scheduleNextPoll(500L)
                         }
-                        else -> scheduleNextPoll(800L)
+                        else -> scheduleNextPoll(350L)
                     }
                 }
             }
@@ -520,7 +522,7 @@ class MainActivity : AppCompatActivity() {
             WorkflowState.WAIT_DEVICE_MODAL -> {
                 evalJs(PortalScripts.checkDeviceModalReadyJs()) { json ->
                     if (!json.optBoolean("ready", false)) {
-                        scheduleNextPoll(350L)
+                        scheduleNextPoll(150L)
                         return@evalJs
                     }
                     val device = currentDevice ?: return@evalJs
@@ -575,7 +577,7 @@ class MainActivity : AppCompatActivity() {
                             updateBrowserStatus("Validation error: ${errs.optString(0)}")
                             workflowState = WorkflowState.WAIT_DEVICE_REVIEW
                         } else {
-                            scheduleNextPoll(350L)
+                            scheduleNextPoll(150L)
                         }
                     }
                 }
@@ -597,13 +599,13 @@ class MainActivity : AppCompatActivity() {
                         }
                         hasLoggedInMenu && !url.contains("/vehiclemaster/viewvehiclemasterlist") -> {
                             binding.webView.loadUrl(PortalScripts.VEHICLE_MASTER_URL)
-                            scheduleNextPoll(800L)
+                            scheduleNextPoll(400L)
                         }
                         hasLogin -> {
                             updateBrowserStatus("Please enter credentials + CAPTCHA and tap Login.")
-                            scheduleNextPoll(1000L)
+                            scheduleNextPoll(500L)
                         }
-                        else -> scheduleNextPoll(800L)
+                        else -> scheduleNextPoll(350L)
                     }
                 }
             }
@@ -611,7 +613,7 @@ class MainActivity : AppCompatActivity() {
             WorkflowState.WAIT_VEHICLE_MODAL -> {
                 evalJs(PortalScripts.checkVehicleModalReadyJs()) { json ->
                     if (!json.optBoolean("ready", false)) {
-                        scheduleNextPoll(350L)
+                        scheduleNextPoll(150L)
                         return@evalJs
                     }
                     val vehicle = currentVehicle ?: return@evalJs
@@ -671,7 +673,7 @@ class MainActivity : AppCompatActivity() {
                             updateBrowserStatus("Validation error: ${errs.optString(0)}")
                             workflowState = WorkflowState.WAIT_VEHICLE_REVIEW
                         } else {
-                            scheduleNextPoll(350L)
+                            scheduleNextPoll(150L)
                         }
                     }
                 }
