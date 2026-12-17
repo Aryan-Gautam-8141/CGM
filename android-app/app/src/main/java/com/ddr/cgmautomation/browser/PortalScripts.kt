@@ -168,19 +168,23 @@ object PortalScripts {
             var reg = $('#VehicleRegNo');
             var combo = $('#DeviceSrNo').data('kendoComboBox');
             var depot = $('#DepotId').data('kendoDropDownList');
-            var ready = reg.length > 0 && reg.is(':visible') && !!combo && !!depot &&
+            if (combo && combo.dataSource.data().length === 0 && !window.__cgmComboReadStarted) {
+                window.__cgmComboReadStarted = true;
+                window.__cgmComboReadDone = false;
+                combo.dataSource.one('requestEnd', function() {
+                    window.__cgmComboReadDone = true;
+                });
+                combo.dataSource.read();
+            }
+            var comboReady = !!combo && (combo.dataSource.data().length > 0 || window.__cgmComboReadDone === true || combo.dataSource._total !== undefined);
+            var ready = reg.length > 0 && reg.is(':visible') && comboReady && !!depot &&
                 !!$('#BusTypeID').data('kendoDropDownList') &&
                 !!$('#MakerId').data('kendoDropDownList') &&
                 !!$('#Fule_type_id').data('kendoDropDownList') &&
                 !!$('#ServiceTypeId').data('kendoDropDownList') &&
                 !!$('#InstallDate').data('kendoDatePicker') &&
                 !!$('#WarrantyEndDate').data('kendoDatePicker') &&
-                depot.dataSource.data().length > 0 &&
-                (combo.dataSource.data().length > 0 || combo.dataSource._total !== undefined);
-            if (combo && combo.dataSource.data().length === 0 && !window.__cgmComboReadStarted) {
-                window.__cgmComboReadStarted = true;
-                combo.dataSource.read();
-            }
+                depot.dataSource.data().length > 0;
             return JSON.stringify({ ready: ready });
         })();
     """.trimIndent()
@@ -209,6 +213,7 @@ object PortalScripts {
             (function() {
                 try {
                     window.__cgmComboReadStarted = false;
+                    window.__cgmComboReadDone = false;
                     var cfg = $payload;
                     var $ = window.jQuery;
                     var combo = $ ? $('#DeviceSrNo').data('kendoComboBox') : null;
@@ -305,8 +310,15 @@ object PortalScripts {
                     setDate('#WarrantyEndDate', cfg.warrantyYear, cfg.warrantyMonth, cfg.warrantyDay, cfg.warrantyEndDate);
 
                     var grid = $('.k-grid[data-role="grid"]').first().data('kendoGrid');
-                    if (grid && grid.editable && grid.editable.options && grid.editable.options.model) {
-                        grid.editable.options.model.set('ServiceTypeId', Number(cfg.serviceTypeValue));
+                    var model = (grid && grid.editable && grid.editable.options) ? grid.editable.options.model : null;
+                    if (model && typeof model.set === 'function') {
+                        model.set('VehicleRegNo', cfg.vehicleReg);
+                        model.set('BusTypeID', Number(cfg.vehicleTypeValue));
+                        model.set('DeviceSrNo', Number(foundVal));
+                        model.set('MakerId', Number(cfg.makerValue));
+                        model.set('Fule_type_id', Number(cfg.fuelTypeValue));
+                        model.set('DepotId', Number(matchedDepot.val));
+                        model.set('ServiceTypeId', Number(cfg.serviceTypeValue));
                     }
                     var valid = (grid && grid.editable && grid.editable.validatable)
                         ? grid.editable.validatable.validate() : true;
@@ -381,8 +393,13 @@ object PortalScripts {
                         setDrop('#Fule_type_id', '8');
                         setDrop('#ServiceTypeId', '1');
                     var grid = $('.k-grid[data-role="grid"]').first().data('kendoGrid');
-                    if (grid && grid.editable && grid.editable.options && grid.editable.options.model) {
-                        grid.editable.options.model.set('ServiceTypeId', 1);
+                    var model = (grid && grid.editable && grid.editable.options) ? grid.editable.options.model : null;
+                    if (model && typeof model.set === 'function') {
+                        model.set('DeviceSrNo', Number(foundVal));
+                        model.set('BusTypeID', 36);
+                        model.set('MakerId', 46);
+                        model.set('Fule_type_id', 8);
+                        model.set('ServiceTypeId', 1);
                     }
                         setDate('#InstallDate', dCfg.installYear, dCfg.installMonth, dCfg.installDay);
                         setDate('#WarrantyEndDate', dCfg.warrantyYear, dCfg.warrantyMonth, dCfg.warrantyDay);
@@ -416,6 +433,7 @@ object PortalScripts {
             (function() {
                 try {
                     window.__cgmComboReadStarted = false;
+                    window.__cgmComboReadDone = false;
                     var cfg = $payload;
                     var $ = window.jQuery;
                     var combo = $ ? $('#DeviceSrNo').data('kendoComboBox') : null;
@@ -423,11 +441,14 @@ object PortalScripts {
                         return JSON.stringify({ ok: false, retry: true });
                     }
                     var textField = combo.options.dataTextField || 'Text';
+                    var valueField = combo.options.dataValueField || 'Value';
                     var items = combo.dataSource.data();
                     var foundIdx = -1;
+                    var foundVal = '';
                     for (var i = 0; i < items.length; i++) {
                         if (String(items[i][textField] || '').trim() === cfg.imei) {
                             foundIdx = i;
+                            foundVal = String(items[i][valueField] || '').trim();
                             break;
                         }
                     }
@@ -454,8 +475,13 @@ object PortalScripts {
                     setDrop('#Fule_type_id', '8');
                     setDrop('#ServiceTypeId', '1');
                     var grid = $('.k-grid[data-role="grid"]').first().data('kendoGrid');
-                    if (grid && grid.editable && grid.editable.options && grid.editable.options.model) {
-                        grid.editable.options.model.set('ServiceTypeId', 1);
+                    var model = (grid && grid.editable && grid.editable.options) ? grid.editable.options.model : null;
+                    if (model && typeof model.set === 'function') {
+                        model.set('DeviceSrNo', Number(foundVal));
+                        model.set('BusTypeID', 36);
+                        model.set('MakerId', 46);
+                        model.set('Fule_type_id', 8);
+                        model.set('ServiceTypeId', 1);
                     }
 
                     function setDate(sel, y, m, d, expectedStr) {
@@ -492,13 +518,16 @@ object PortalScripts {
                     var cfg = $payload;
                     var $ = window.jQuery;
                     var regEl = document.querySelector('#VehicleRegNo');
-                    if (!regEl) throw new Error('Missing #VehicleRegNo');
+                    var depot = $ ? $('#DepotId').data('kendoDropDownList') : null;
+                    var combo = $ ? $('#DeviceSrNo').data('kendoComboBox') : null;
+                    if (!regEl || !depot || !combo) {
+                        return JSON.stringify({ ok: false, retry: true });
+                    }
                     regEl.value = cfg.vehicleReg;
                     regEl.dispatchEvent(new Event('input', { bubbles: true }));
                     regEl.dispatchEvent(new Event('change', { bubbles: true }));
                     regEl.dispatchEvent(new Event('blur', { bubbles: true }));
 
-                    var depot = $('#DepotId').data('kendoDropDownList');
                     var dTextF = depot.options.dataTextField || 'Text';
                     var dValF = depot.options.dataValueField || 'Value';
                     var dItems = depot.dataSource.data();
@@ -529,20 +558,12 @@ object PortalScripts {
                     depot.trigger('change');
                     $('#DepotId').trigger('change');
 
-                    var combo = $('#DeviceSrNo').data('kendoComboBox');
                     var grid = $('.k-grid[data-role="grid"]').first().data('kendoGrid');
                     var model = (grid && grid.editable && grid.editable.options) ? grid.editable.options.model : null;
                     if (model && typeof model.set === 'function') {
-                        model.set('Device_Id', cfg.imei);
-                        model.set('Iccid', cfg.iccid);
-                        model.set('ModelId', Number(cfg.modelValue));
-                        model.set('Type', cfg.typeValue);
-                        model.set('SerialNo', '');
-                        model.set('IPAddress', cfg.imei);
-                        model.set('DeviceSIMNumber', cfg.esim1Number);
-                        model.set('ServiceProviderId', Number(cfg.esim1ProviderValue));
-                        model.set('DeviceSIMNumber1', cfg.esim2Number);
-                        model.set('ServiceProviderId1', Number(cfg.esim2ProviderValue));
+                        model.set('VehicleRegNo', cfg.vehicleReg);
+                        model.set('DepotId', Number(matchedDepot.val));
+                        model.set('ServiceTypeId', 1);
                     }
                     var valid = (grid && grid.editable && grid.editable.validatable)
                         ? grid.editable.validatable.validate() : true;

@@ -227,13 +227,24 @@ class MainActivity : AppCompatActivity() {
 
         binding.btnClear.setOnClickListener {
             binding.etGpsBullInput.setText("")
+            binding.etVehicleRegMain.setText("")
         }
 
+        val refreshInputPreview = {
+            updateParsedPreview(binding.etGpsBullInput.text?.toString().orEmpty())
+        }
         binding.etGpsBullInput.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
             override fun afterTextChanged(s: Editable?) {
-                updateParsedPreview(s?.toString().orEmpty())
+                refreshInputPreview()
+            }
+        })
+        binding.etVehicleRegMain.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                refreshInputPreview()
             }
         })
 
@@ -344,6 +355,18 @@ class MainActivity : AppCompatActivity() {
                     }
                     if (idx < devices.lastIndex) sb.append("\n")
                 }
+                val mainReg = binding.etVehicleRegMain.text?.toString().orEmpty().trim()
+                if (mainReg.isNotEmpty() && devices.size == 1 && devices[0].vehicleReg.isEmpty()) {
+                    runCatching { rtoMapping.resolveFromReg(mainReg) }
+                        .onSuccess { info ->
+                            val dates = GpsBullParser.computeInstallAndWarrantyDates()
+                            sb.append("\nVehicle Reg      : ${GpsBullParser.normalizeVehicleReg(mainReg)} (${info.rtoCode} -> ${info.district})")
+                            sb.append("\nDates            : ${dates.installDate} -> ${dates.warrantyEndDate}")
+                        }
+                        .onFailure { err ->
+                            sb.append("\nVehicle Reg Err  : ${err.message}")
+                        }
+                }
                 binding.tvParsedPreview.text = sb.toString().trimEnd()
             }
             .onFailure { err ->
@@ -360,7 +383,22 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        pendingDevices = parsed.getOrThrow().toMutableList()
+        val list = parsed.getOrThrow().toMutableList()
+        val mainRegRaw = binding.etVehicleRegMain.text?.toString().orEmpty().trim()
+        if (mainRegRaw.isNotEmpty()) {
+            val normalizedReg = runCatching {
+                val r = GpsBullParser.normalizeVehicleReg(mainRegRaw)
+                rtoMapping.resolveFromReg(r)
+                r
+            }.getOrElse {
+                showErrorDialog("Invalid Vehicle Reg", it.message ?: "Invalid Vehicle Reg No")
+                return
+            }
+            if (list.size == 1 && list[0].vehicleReg.isEmpty()) {
+                list[0] = list[0].copy(vehicleReg = normalizedReg)
+            }
+        }
+        pendingDevices = list
         if (runMode == RunMode.PC_BRIDGE) {
             runNextPcDevice()
         } else {
@@ -693,7 +731,7 @@ class MainActivity : AppCompatActivity() {
             WorkflowState.PREFILL_VEHICLE_MODAL -> {
                 evalJs(PortalScripts.checkVehicleModalReadyJs()) { json ->
                     if (!json.optBoolean("ready", false)) {
-                        scheduleNextPoll(50L)
+                        scheduleNextPoll(30L)
                         return@evalJs
                     }
                     val dev = currentDevice ?: return@evalJs
@@ -740,7 +778,7 @@ class MainActivity : AppCompatActivity() {
             WorkflowState.WAIT_VEHICLE_MODAL -> {
                 evalJs(PortalScripts.checkVehicleModalReadyJs()) { json ->
                     if (!json.optBoolean("ready", false)) {
-                        scheduleNextPoll(50L)
+                        scheduleNextPoll(30L)
                         return@evalJs
                     }
                     val vehicle = currentVehicle ?: return@evalJs
