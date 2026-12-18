@@ -44,8 +44,7 @@ object UpdateManager {
         return 0
     }
 
-    fun checkForUpdates(currentVersion: String, pcBridgeUrl: String, githubToken: String): UpdateInfo {
-        // 1. Try GitHub Releases API (supports public repos or private repos with optional token).
+    fun checkForUpdates(currentVersion: String, githubToken: String): UpdateInfo {
         val ghAttempt = runCatching { queryGitHubLatest(currentVersion, githubToken) }
         ghAttempt.getOrNull()?.let { result ->
             if (result.status == UpdateInfo.Status.UPDATE_AVAILABLE || result.status == UpdateInfo.Status.UP_TO_DATE) {
@@ -53,25 +52,18 @@ object UpdateManager {
             }
         }
 
-        // 2. Fall back to PC Wi-Fi Bridge (/api/version) if configured.
-        val cleanBridge = pcBridgeUrl.trim().trimEnd('/')
-        if (cleanBridge.startsWith("http://") || cleanBridge.startsWith("https://")) {
-            val pcAttempt = runCatching { queryPcBridge(currentVersion, cleanBridge) }
-            pcAttempt.getOrNull()?.let { return it }
-        }
-
         val ghFailure = ghAttempt.exceptionOrNull()?.message ?: ghAttempt.getOrNull()?.message.orEmpty()
         return if (ghFailure.contains("404") || ghFailure.contains("401") || ghFailure.contains("403")) {
             UpdateInfo(
                 status = UpdateInfo.Status.MANUAL_BROWSER_NEEDED,
                 currentVersion = currentVersion,
-                message = "Repo is private or requires login. Tap \"GitHub Releases\" to check in browser, or connect PC Wi-Fi Bridge."
+                message = "Repo is private or requires login. Tap \"GitHub Releases\" to check in browser."
             )
         } else {
             UpdateInfo(
                 status = UpdateInfo.Status.ERROR,
                 currentVersion = currentVersion,
-                message = ghFailure.ifEmpty { "Unable to reach GitHub or PC Bridge." }
+                message = ghFailure.ifEmpty { "Unable to reach GitHub Releases." }
             )
         }
     }
@@ -133,47 +125,6 @@ object UpdateManager {
                     currentVersion = currentVersion,
                     latestVersion = tag.ifEmpty { currentVersion },
                     source = "GitHub Release",
-                    message = "You are on the latest version (v$currentVersion)."
-                )
-            }
-        } finally {
-            conn.disconnect()
-        }
-    }
-
-    private fun queryPcBridge(currentVersion: String, cleanBridge: String): UpdateInfo {
-        val conn = (URL("$cleanBridge/api/version").openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = 4000
-            readTimeout = 6000
-            setRequestProperty("Accept", "application/json")
-        }
-
-        return try {
-            val code = conn.responseCode
-            if (code !in 200..299) {
-                throw IllegalStateException("PC Bridge HTTP $code")
-            }
-            val body = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
-            val json = JSONObject(body)
-            val latest = json.optString("version", "0.0.0")
-            val dlPath = json.optString("downloadPath", "")
-            if (dlPath.isNotEmpty() && compareVersions(latest, currentVersion) > 0) {
-                UpdateInfo(
-                    status = UpdateInfo.Status.UPDATE_AVAILABLE,
-                    currentVersion = currentVersion,
-                    latestVersion = latest,
-                    downloadUrl = "$cleanBridge$dlPath",
-                    releaseNotes = "Latest APK ready on your PC (${json.optString("fileName")}).",
-                    source = "PC Wi-Fi Bridge",
-                    message = "Update v$latest is available from PC Bridge!"
-                )
-            } else {
-                UpdateInfo(
-                    status = UpdateInfo.Status.UP_TO_DATE,
-                    currentVersion = currentVersion,
-                    latestVersion = latest,
-                    source = "PC Wi-Fi Bridge",
                     message = "You are on the latest version (v$currentVersion)."
                 )
             }

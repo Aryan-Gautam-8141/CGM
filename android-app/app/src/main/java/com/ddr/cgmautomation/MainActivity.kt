@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.net.Uri
+import android.net.http.SslError
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -20,9 +21,11 @@ import android.view.LayoutInflater
 import android.view.View
 import android.webkit.CookieManager
 import android.webkit.JsResult
+import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -40,9 +43,9 @@ import com.ddr.cgmautomation.browser.PortalScripts
 import com.ddr.cgmautomation.databinding.ActivityMainBinding
 import com.ddr.cgmautomation.databinding.DialogVehicleRegBinding
 import com.ddr.cgmautomation.model.DeviceEntry
-import com.ddr.cgmautomation.model.RunMode
 import com.ddr.cgmautomation.model.VehicleEntry
-import com.ddr.cgmautomation.network.PcBridgeClient
+import com.ddr.cgmautomation.network.CgmPortalClient
+import com.ddr.cgmautomation.network.PortalSubmitResult
 import com.ddr.cgmautomation.parser.GpsBullParser
 import com.ddr.cgmautomation.parser.RtoMapping
 import com.ddr.cgmautomation.storage.AppPrefs
@@ -56,18 +59,10 @@ import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
 
-    private enum class WorkflowState {
-        IDLE,
-        WAIT_LOGIN_FOR_DEVICE,
-        WAIT_DEVICE_MODAL,
-        WAIT_DEVICE_REVIEW,
-        WAIT_DEVICE_SUBMIT_RESULT,
-        PREFILL_VEHICLE_LOGIN,
-        PREFILL_VEHICLE_MODAL,
-        WAIT_LOGIN_FOR_VEHICLE,
-        WAIT_VEHICLE_MODAL,
-        WAIT_VEHICLE_REVIEW,
-        WAIT_VEHICLE_SUBMIT_RESULT
+    private enum class PendingResumeKind {
+        NONE,
+        DEVICE_QUEUE,
+        VEHICLE_PREFLIGHT
     }
 
     private lateinit var binding: ActivityMainBinding
@@ -77,35 +72,33 @@ class MainActivity : AppCompatActivity() {
     private val handler = Handler(Looper.getMainLooper())
     private val ioExecutor = Executors.newSingleThreadExecutor()
 
-    private var runMode = RunMode.PHONE_WEBVIEW
-    private var workflowState = WorkflowState.IDLE
+    private var webUserAgent: String = MOBILE_CHROME_UA
+    private var isPortalLoggedIn: Boolean = false
+    private var pendingResumeKind: PendingResumeKind = PendingResumeKind.NONE
     private var pendingDevices: MutableList<DeviceEntry> = mutableListOf()
-    private var currentDevice: DeviceEntry? = null
-    private var currentVehicle: VehicleEntry? = null
-    private var vehicleModalPrefilled: Boolean = false
-    private var pendingVehiclePromptTitle: String = "Add Vehicle"
-    private var pendingVehiclePromptNote: String = ""
-    private var stateStartMs: Long = 0L
-    private var submitModalClosedAtMs: Long = 0L
-    private var lastJsAlert: String = ""
-    private var activePollRunnable: Runnable? = null
-    private var isWebViewLoadingPage: Boolean = false
-    private var pendingNavUrl: String = ""
-    private var pendingNavTargetFragment: String = ""
-    private var pendingNavStartedAtMs: Long = 0L
+    private var pendingVehicleOnlyImei: String = ""
+    private var pendingVehicleOnlyReg: String = ""
+    private var activeBatchRunning: Boolean = false
+
     private val persistentAlertItems: MutableList<String> = mutableListOf()
     private var nextPersistentNotifId: Int = 2001
+
+    private val keepAliveRunnable = object : Runnable {
+        override fun run() {
+            if (isPortalLoggedIn) {
+                binding.webView.evaluateJavascript(PortalScripts.keepSessionAliveJs(), null)
+                CookieManager.getInstance().flush()
+                refreshSessionStatusAsync(quiet = true)
+            }
+            handler.postDelayed(this, 60_000L)
+        }
+    }
 
     companion object {
         private const val ALERT_CHANNEL_ID = "cgm_already_added_alerts"
         private const val REQ_POST_NOTIFICATIONS = 1001
-    }
-    private val keepAliveRunnable = object : Runnable {
-        override fun run() {
-            binding.webView.evaluateJavascript(PortalScripts.keepSessionAliveJs(), null)
-            CookieManager.getInstance().flush()
-            handler.postDelayed(this, 60_000L)
-        }
+        private const val MOBILE_CHROME_UA =
+            "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -133,6 +126,12 @@ class MainActivity : AppCompatActivity() {
         handler.postDelayed(keepAliveRunnable, 60_000L)
     }
 
+    override fun onResume() {
+        super.onResume()
+        binding.webView.onResume()
+        binding.webView.resumeTimers()
+    }
+
     override fun onPause() {
         CookieManager.getInstance().flush()
         super.onPause()
@@ -147,15 +146,17 @@ class MainActivity : AppCompatActivity() {
         binding.webView.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
-            databaseEnabled = true
+            javaScriptCanOpenWindowsAutomatically = true
             useWideViewPort = true
             loadWithOverviewMode = true
             setSupportZoom(true)
             builtInZoomControls = true
             displayZoomControls = false
-            userAgentString = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            cacheMode = WebSettings.LOAD_DEFAULT
+            userAgentString = MOBILE_CHROME_UA
             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
         }
+        webUserAgent = binding.webView.settings.userAgentString ?: MOBILE_CHROME_UA
 
         binding.webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
@@ -164,25 +165,38 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
-                isWebViewLoadingPage = true
+                binding.browserProgressBar.visibility = View.VISIBLE
+                binding.browserProgressBar.progress = 15
+                updateBrowserStatus("Loading ${shortUrl(url)}...")
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
-                isWebViewLoadingPage = false
-                val lowerUrl = url?.lowercase().orEmpty()
-                if (pendingNavTargetFragment.isNotEmpty() && lowerUrl.contains(pendingNavTargetFragment)) {
-                    pendingNavUrl = ""
-                    pendingNavTargetFragment = ""
-                }
+                binding.browserProgressBar.visibility = View.GONE
                 CookieManager.getInstance().flush()
+
+                val lowerUrl = url?.lowercase().orEmpty()
                 if (lowerUrl.contains("/devicemaster/") || lowerUrl.contains("/vehiclemaster/")) {
                     val dates = GpsBullParser.computeInstallAndWarrantyDates()
                     binding.webView.evaluateJavascript(PortalScripts.installManualAutoDefaultsHookJs(dates), null)
                 }
-                if (workflowState != WorkflowState.IDLE) {
-                    activePollRunnable?.let { handler.removeCallbacks(it) }
-                    handler.post { pollWorkflowStep() }
+
+                binding.webView.evaluateJavascript(PortalScripts.checkLoginStateJs()) { raw ->
+                    val json = parseJsJsonResult(raw)
+                    val loggedIn = json.optBoolean("loggedIn", false)
+                    val hasLogin = json.optBoolean("hasLogin", false)
+                    updateSessionBadge(loggedIn)
+                    if (loggedIn) {
+                        updateBrowserStatus("Logged in (${shortUrl(url)}). Ready for instant automation!")
+                        ioExecutor.execute { CgmPortalClient.ensureDepotMap(webUserAgent) }
+                        if (pendingResumeKind != PendingResumeKind.NONE) {
+                            resumePendingWorkflowAfterLogin()
+                        }
+                    } else if (hasLogin) {
+                        updateBrowserStatus("Enter credentials + CAPTCHA and tap Login.")
+                    } else {
+                        updateBrowserStatus("Loaded ${shortUrl(url)}")
+                    }
                 }
             }
 
@@ -193,27 +207,49 @@ class MainActivity : AppCompatActivity() {
             ) {
                 super.onReceivedError(view, request, error)
                 if (request?.isForMainFrame == true) {
-                    isWebViewLoadingPage = false
-                    pendingNavUrl = ""
-                    pendingNavTargetFragment = ""
+                    binding.browserProgressBar.visibility = View.GONE
+                    val desc = error?.description?.toString().orEmpty().ifEmpty { "Network error" }
+                    updateBrowserStatus("Browser load error: $desc — tap Reload.")
                 }
+            }
+
+            override fun onReceivedHttpError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                errorResponse: WebResourceResponse?
+            ) {
+                super.onReceivedHttpError(view, request, errorResponse)
+                if (request?.isForMainFrame == true) {
+                    val code = errorResponse?.statusCode ?: 0
+                    updateBrowserStatus("Portal returned HTTP $code — tap Login or Reload.")
+                }
+            }
+
+            override fun onReceivedSslError(
+                view: WebView?,
+                handler: SslErrorHandler?,
+                error: SslError?
+            ) {
+                handler?.cancel()
+                binding.browserProgressBar.visibility = View.GONE
+                updateBrowserStatus("SSL certificate verification failed — check phone date/time or network.")
             }
         }
 
         binding.webView.webChromeClient = object : WebChromeClient() {
-            override fun onJsAlert(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
-                val msg = message.orEmpty()
-                if (workflowState != WorkflowState.IDLE) {
-                    lastJsAlert = msg
-                    result?.confirm()
-                    updateBrowserStatus("Portal alert: $msg")
-                    activePollRunnable?.let { handler.removeCallbacks(it) }
-                    handler.post { pollWorkflowStep() }
-                    return true
+            override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                if (newProgress in 1..99) {
+                    binding.browserProgressBar.visibility = View.VISIBLE
+                    binding.browserProgressBar.progress = newProgress
+                } else if (newProgress >= 100) {
+                    binding.browserProgressBar.visibility = View.GONE
                 }
+            }
+
+            override fun onJsAlert(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
                 AlertDialog.Builder(this@MainActivity)
                     .setTitle("CGM Portal")
-                    .setMessage(msg)
+                    .setMessage(message.orEmpty())
                     .setPositiveButton("OK") { _, _ -> result?.confirm() }
                     .setOnCancelListener { result?.cancel() }
                     .show()
@@ -221,10 +257,6 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onJsConfirm(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
-                if (workflowState != WorkflowState.IDLE) {
-                    result?.confirm()
-                    return true
-                }
                 AlertDialog.Builder(this@MainActivity)
                     .setTitle("CGM Portal")
                     .setMessage(message.orEmpty())
@@ -244,7 +276,6 @@ class MainActivity : AppCompatActivity() {
         binding.tvAppVersion.text = "App Updates (v$currentVersion)"
         binding.etGithubToken.setText(prefs.githubToken)
         binding.switchAutoSubmit.isChecked = prefs.autoSubmit
-        binding.etPcBridgeUrl.setText(prefs.pcBridgeUrl)
 
         binding.toolbar.setOnMenuItemClickListener { item ->
             if (item.itemId == R.id.action_check_updates) {
@@ -256,13 +287,12 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        binding.modeToggleGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
-            if (!isChecked) return@addOnButtonCheckedListener
-            runMode = if (checkedId == R.id.btnModePc) RunMode.PC_BRIDGE else RunMode.PHONE_WEBVIEW
-        }
-
         binding.switchAutoSubmit.setOnCheckedChangeListener { _, isChecked ->
             prefs.autoSubmit = isChecked
+        }
+
+        binding.btnOpenLoginBrowser.setOnClickListener {
+            binding.bottomNav.selectedItemId = R.id.nav_browser
         }
 
         binding.btnPaste.setOnClickListener {
@@ -304,40 +334,31 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnVehicleOnly.setOnClickListener {
-            showVehicleRegDialog(prefillImei = "", allowEditImei = true, headerNote = "Enter Vehicle Reg No and Device IMEI.")
+            showVehicleRegDialog(
+                prefillImei = "",
+                allowEditImei = true,
+                headerNote = "Enter Vehicle Reg No and Device IMEI."
+            )
+        }
+
+        binding.btnBrowserBack.setOnClickListener {
+            if (binding.webView.canGoBack()) binding.webView.goBack()
+        }
+
+        binding.btnBrowserForward.setOnClickListener {
+            if (binding.webView.canGoForward()) binding.webView.goForward()
+        }
+
+        binding.btnBrowserHome.setOnClickListener {
+            binding.webView.loadUrl(PortalScripts.BASE_URL)
         }
 
         binding.btnBrowserReload.setOnClickListener {
             binding.webView.reload()
         }
 
-        binding.btnReviewSubmit.setOnClickListener {
-            triggerModalSubmit()
-        }
-
-        binding.btnReviewSkip.setOnClickListener {
-            cancelModalAndHandleSkip()
-        }
-
-        binding.btnSaveBridgeUrl.setOnClickListener {
-            prefs.pcBridgeUrl = binding.etPcBridgeUrl.text?.toString().orEmpty()
-            Toast.makeText(this, "PC Bridge URL saved", Toast.LENGTH_SHORT).show()
-        }
-
-        binding.btnTestBridge.setOnClickListener {
-            val url = binding.etPcBridgeUrl.text?.toString().orEmpty()
-            prefs.pcBridgeUrl = url
-            binding.tvBridgeStatus.text = "Connecting..."
-            ioExecutor.execute {
-                val res = runCatching { PcBridgeClient.testHealth(url) }
-                runOnUiThread {
-                    res.onSuccess {
-                        binding.tvBridgeStatus.text = "Connected: ${it.message}"
-                    }.onFailure { err ->
-                        binding.tvBridgeStatus.text = "Failed: ${err.message}"
-                    }
-                }
-            }
+        binding.btnBackToAutomation.setOnClickListener {
+            binding.bottomNav.selectedItemId = R.id.nav_automation
         }
 
         binding.btnClearLogs.setOnClickListener {
@@ -378,7 +399,10 @@ class MainActivity : AppCompatActivity() {
         binding.tabAutomation.visibility = if (itemId == R.id.nav_automation) View.VISIBLE else View.GONE
         binding.tabBrowser.visibility = if (itemId == R.id.nav_browser) View.VISIBLE else View.GONE
         binding.tabSettings.visibility = if (itemId == R.id.nav_settings) View.VISIBLE else View.GONE
-        if (itemId == R.id.nav_settings) {
+        if (itemId == R.id.nav_browser) {
+            binding.webView.onResume()
+            binding.webView.requestFocus()
+        } else if (itemId == R.id.nav_settings) {
             refreshAuditLogs()
         }
     }
@@ -408,15 +432,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 val mainReg = binding.etVehicleRegMain.text?.toString().orEmpty().trim()
                 if (mainReg.isNotEmpty() && devices.size == 1 && devices[0].vehicleReg.isEmpty()) {
-                    runCatching { rtoMapping.resolveFromReg(mainReg) }
-                        .onSuccess { info ->
-                            val dates = GpsBullParser.computeInstallAndWarrantyDates()
-                            sb.append("\nVehicle Reg      : ${GpsBullParser.normalizeVehicleReg(mainReg)} (${info.rtoCode} -> ${info.district})")
-                            sb.append("\nDates            : ${dates.installDate} -> ${dates.warrantyEndDate}")
-                        }
-                        .onFailure { err ->
-                            sb.append("\nVehicle Reg Err  : ${err.message}")
-                        }
+                    sb.append("Vehicle Section  : ${GpsBullParser.normalizeVehicleReg(mainReg)}\n")
                 }
                 binding.tvParsedPreview.text = sb.toString().trimEnd()
             }
@@ -471,164 +487,356 @@ class MainActivity : AppCompatActivity() {
             }
         }
         pendingDevices = list
-        if (runMode == RunMode.PC_BRIDGE) {
-            runNextPcDevice()
+        activeBatchRunning = true
+        setLastStatus("Checking portal session...")
+        setActionButtonsEnabled(false)
+
+        ioExecutor.execute {
+            val sessionCheck = CgmPortalClient.fetchUnassignedDevices(webUserAgent)
+            runOnUiThread {
+                setActionButtonsEnabled(true)
+                if (sessionCheck.sessionExpired) {
+                    updateSessionBadge(false)
+                    promptLoginAndResume(PendingResumeKind.DEVICE_QUEUE)
+                } else {
+                    updateSessionBadge(true)
+                    processNextDevice()
+                }
+            }
+        }
+    }
+
+    private fun promptLoginAndResume(kind: PendingResumeKind) {
+        pendingResumeKind = kind
+        updateBrowserStatus("Please solve CAPTCHA & Login — automation runs right after!")
+        setLastStatus("Login + CAPTCHA required. Switched to Portal Browser.")
+        binding.bottomNav.selectedItemId = R.id.nav_browser
+        val cur = binding.webView.url.orEmpty()
+        if (!cur.contains("vtmscgm.gujarat.gov.in")) {
+            binding.webView.loadUrl(PortalScripts.BASE_URL)
+        }
+        Toast.makeText(this, "Enter CAPTCHA & tap Login. Automation will resume automatically.", Toast.LENGTH_LONG).show()
+    }
+
+    private fun resumePendingWorkflowAfterLogin() {
+        val kind = pendingResumeKind
+        if (kind == PendingResumeKind.NONE) return
+        pendingResumeKind = PendingResumeKind.NONE
+
+        ioExecutor.execute {
+            val sessionCheck = CgmPortalClient.fetchUnassignedDevices(webUserAgent)
+            runOnUiThread {
+                if (sessionCheck.sessionExpired) {
+                    pendingResumeKind = kind
+                    updateSessionBadge(false)
+                    return@runOnUiThread
+                }
+                updateSessionBadge(true)
+                binding.bottomNav.selectedItemId = R.id.nav_automation
+                when (kind) {
+                    PendingResumeKind.DEVICE_QUEUE -> processNextDevice()
+                    PendingResumeKind.VEHICLE_PREFLIGHT ->
+                        runVehiclePreflight(pendingVehicleOnlyImei, pendingVehicleOnlyReg)
+                    PendingResumeKind.NONE -> Unit
+                }
+            }
+        }
+    }
+
+    private fun processNextDevice() {
+        val next = pendingDevices.removeFirstOrNull()
+        if (next == null) {
+            activeBatchRunning = false
+            setActionButtonsEnabled(true)
+            setLastStatus("All queued devices & vehicles completed!")
+            return
+        }
+
+        if (binding.switchAutoSubmit.isChecked) {
+            submitDeviceFast(next)
         } else {
-            runNextPhoneDevice()
+            showDeviceReviewDialog(next)
         }
     }
 
-    private fun runNextPhoneDevice() {
-        val next = pendingDevices.removeFirstOrNull()
-        if (next == null) {
-            workflowState = WorkflowState.IDLE
-            binding.reviewActionBar.visibility = View.GONE
-            updateBrowserStatus("All queued devices processed.")
-            setLastStatus("All queued devices processed.")
-            return
-        }
+    private fun showDeviceReviewDialog(dev: DeviceEntry) {
+        val msg = """
+            Device Id / IMEI : ${dev.imei}
+            ICCID            : ${dev.iccid}
+            Model            : ${dev.modelName}
+            Type             : ${dev.typeName}
+            Serial No        : (blank)
+            IMEI No.         : ${dev.imei}
+            Billing Network  : ${dev.billingNetwork}
+            E SIM 1          : ${dev.esim1Number} (${dev.esim1ProviderName})
+            E SIM 2          : ${dev.esim2Number} (${dev.esim2ProviderName})
+            ${if (dev.vehicleReg.isNotEmpty()) "Vehicle Reg      : ${dev.vehicleReg}" else ""}
+        """.trimIndent().trim()
 
-        currentDevice = next
-        currentVehicle = null
-        vehicleModalPrefilled = false
-        lastJsAlert = ""
-        binding.bottomNav.selectedItemId = R.id.nav_browser
-        updateBrowserStatus("Opening Device Masters for IMEI ${next.imei}...")
-        navigateOrReuse(PortalScripts.DEVICE_MASTER_URL, "/devicemaster/viewdevicelist", WorkflowState.WAIT_LOGIN_FOR_DEVICE)
+        AlertDialog.Builder(this)
+            .setTitle("Verify Device Master")
+            .setMessage(msg)
+            .setCancelable(false)
+            .setPositiveButton("Submit Device") { _, _ ->
+                submitDeviceFast(dev)
+            }
+            .setNeutralButton("Skip Device") { _, _ ->
+                prefs.appendLog("DEVICE", dev.imei, "SKIPPED", "Skipped by user")
+                refreshAuditLogs()
+                runVehiclePreflight(dev.imei, dev.vehicleReg)
+            }
+            .setNegativeButton("Stop Batch") { _, _ ->
+                pendingDevices.clear()
+                activeBatchRunning = false
+                setLastStatus("Stopped by user.")
+            }
+            .show()
     }
 
-    private fun runNextPcDevice() {
-        val next = pendingDevices.removeFirstOrNull()
-        if (next == null) {
-            setLastStatus("All queued PC tasks completed.")
-            return
-        }
-        currentDevice = next
-        val bridgeUrl = prefs.pcBridgeUrl
-        val autoSubmit = binding.switchAutoSubmit.isChecked
-        val blockText = next.rawBlock.ifBlank { reconstructMinimalBlock(next) }
+    private fun submitDeviceFast(dev: DeviceEntry) {
+        setActionButtonsEnabled(false)
+        setLastStatus("Submitting Device ${dev.imei}...")
 
-        setLastStatus("Sending Device ${next.imei} to PC Chrome ($bridgeUrl)...")
         ioExecutor.execute {
-            val res = runCatching { PcBridgeClient.sendDevice(bridgeUrl, blockText, autoSubmit) }
+            val res = CgmPortalClient.submitDevice(dev, webUserAgent)
             runOnUiThread {
-                res.onSuccess { r ->
-                    prefs.appendLog("PC DEVICE", next.imei, r.status, r.message)
-                    refreshAuditLogs()
-                    setLastStatus("PC Device ${next.imei}: ${r.status} — ${r.message}")
-
-                    if (r.ok) {
-                        val isAlreadyAdded = r.status == "ALREADY_EXISTS"
-                        if (isAlreadyAdded) {
-                            showPersistentAlreadyAddedBanner(
-                                "Device Already Added",
-                                "IMEI ${next.imei}: ${r.message}"
-                            )
-                            Toast.makeText(
-                                this,
-                                "Notice: Device ${next.imei} is already added in Device Masters!",
-                                Toast.LENGTH_LONG
-                            ).show()
-                        }
-                        if (next.vehicleReg.isNotEmpty()) {
-                            submitPcVehicle(next.vehicleReg, next.imei)
-                        } else {
-                            showVehicleRegDialog(
-                                prefillImei = next.imei,
-                                allowEditImei = false,
-                                title = if (isAlreadyAdded) "Device Already Added — Add Vehicle" else "Add Vehicle",
-                                headerNote = if (isAlreadyAdded) {
-                                    "Device ${next.imei} is already added in Device Masters.\nEnter Vehicle Reg No to continue:"
-                                } else {
-                                    "Device ${next.imei} ready (${r.status}). Enter Vehicle Reg No:"
-                                }
-                            )
-                        }
-                    } else {
-                        showErrorDialog("PC Device Error", r.message)
+                setActionButtonsEnabled(true)
+                when (res.status) {
+                    PortalSubmitResult.Status.SUBMITTED -> {
+                        prefs.appendLog("DEVICE", dev.imei, "SUBMITTED", res.message)
+                        refreshAuditLogs()
+                        setLastStatus("Device ${dev.imei} added! Checking Vehicle Master...")
+                        Toast.makeText(this, "Device ${dev.imei} added!", Toast.LENGTH_SHORT).show()
+                        runVehiclePreflight(dev.imei, dev.vehicleReg)
                     }
-                }.onFailure { err ->
-                    prefs.appendLog("PC DEVICE", next.imei, "ERROR", err.message ?: "Connection failed")
-                    refreshAuditLogs()
-                    showErrorDialog("PC Bridge Error", err.message ?: "Could not reach PC bridge at $bridgeUrl")
-                }
-            }
-        }
-    }
-
-    private fun submitPcVehicle(vehicleReg: String, imei: String) {
-        val entry = runCatching { GpsBullParser.buildVehicleEntry(vehicleReg, imei, rtoMapping) }
-            .getOrElse {
-                showErrorDialog("Invalid Vehicle Input", it.message ?: "Invalid Vehicle Reg or IMEI")
-                return
-            }
-        val bridgeUrl = prefs.pcBridgeUrl
-        val autoSubmit = binding.switchAutoSubmit.isChecked
-        setLastStatus("Sending Vehicle ${entry.vehicleReg} (${entry.districtName}) to PC Chrome...")
-
-        ioExecutor.execute {
-            val res = runCatching { PcBridgeClient.sendVehicle(bridgeUrl, entry.vehicleReg, entry.imei, autoSubmit) }
-            runOnUiThread {
-                res.onSuccess { r ->
-                    prefs.appendLog("PC VEHICLE", "${entry.vehicleReg} (${entry.imei})", r.status, r.message)
-                    refreshAuditLogs()
-                    setLastStatus("PC Vehicle ${entry.vehicleReg}: ${r.status} — ${r.message}")
-                    if (r.status == "ALREADY_REGISTERED") {
+                    PortalSubmitResult.Status.ALREADY_EXISTS -> {
+                        prefs.appendLog("DEVICE", dev.imei, "ALREADY_EXISTS", res.message)
+                        refreshAuditLogs()
                         showPersistentAlreadyAddedBanner(
-                            "Vehicle Already Registered",
-                            "${entry.vehicleReg} (IMEI ${entry.imei}): ${r.message}"
+                            "Device Already Added",
+                            "IMEI ${dev.imei} — ${res.message}"
                         )
-                        showErrorDialog("Vehicle Already Registered", r.message)
-                    } else if (!r.ok) {
-                        if (r.message.contains("already", ignoreCase = true) ||
-                            r.message.contains("mapped", ignoreCase = true)
-                        ) {
-                            showPersistentAlreadyAddedBanner(
-                                "Vehicle Already Added",
-                                "${entry.vehicleReg} (IMEI ${entry.imei}): ${r.message}"
-                            )
-                        }
-                        showErrorDialog("PC Vehicle Error", r.message)
-                    } else {
-                        Toast.makeText(this, "PC Vehicle ${entry.vehicleReg}: ${r.status}", Toast.LENGTH_LONG).show()
-                        if (pendingDevices.isNotEmpty()) runNextPcDevice()
+                        setLastStatus("Notice: Device ${dev.imei} already added. Checking Vehicle Master...")
+                        runVehiclePreflight(dev.imei, dev.vehicleReg)
                     }
-                }.onFailure { err ->
-                    prefs.appendLog("PC VEHICLE", entry.vehicleReg, "ERROR", err.message ?: "Connection failed")
-                    refreshAuditLogs()
-                    showErrorDialog("PC Bridge Error", err.message ?: "Failed")
+                    PortalSubmitResult.Status.SESSION_EXPIRED -> {
+                        pendingDevices.add(0, dev)
+                        updateSessionBadge(false)
+                        promptLoginAndResume(PendingResumeKind.DEVICE_QUEUE)
+                    }
+                    else -> {
+                        activeBatchRunning = false
+                        prefs.appendLog("DEVICE", dev.imei, "ERROR", res.message)
+                        refreshAuditLogs()
+                        setLastStatus("Device ${dev.imei} error: ${res.message}")
+                        showErrorDialog("Device Submission Error", res.message)
+                    }
                 }
             }
         }
     }
 
-    private fun startPhoneVehicleStep(vehicleReg: String, imei: String) {
+    private fun runVehiclePreflight(imei: String, prefilledReg: String) {
+        val cleanImei = imei.trim()
+        pendingVehicleOnlyImei = cleanImei
+        pendingVehicleOnlyReg = prefilledReg.trim()
+        setActionButtonsEnabled(false)
+        setLastStatus("Checking IMEI $cleanImei availability in Vehicle Master...")
+
+        ioExecutor.execute {
+            val devListRes = CgmPortalClient.fetchUnassignedDevices(webUserAgent)
+            if (devListRes.sessionExpired) {
+                runOnUiThread {
+                    setActionButtonsEnabled(true)
+                    updateSessionBadge(false)
+                    promptLoginAndResume(PendingResumeKind.VEHICLE_PREFLIGHT)
+                }
+                return@execute
+            }
+            if (!devListRes.ok) {
+                runOnUiThread {
+                    setActionButtonsEnabled(true)
+                    activeBatchRunning = false
+                    showErrorDialog("Vehicle Check Failed", devListRes.error)
+                }
+                return@execute
+            }
+
+            val deviceSrNoVal = devListRes.imeiToDeviceSrNo[cleanImei]
+            if (deviceSrNoVal.isNullOrEmpty()) {
+                val msg = "Vehicle is already registered — IMEI $cleanImei is already assigned to another vehicle (not in ${devListRes.imeiToDeviceSrNo.size} unassigned devices). Stopped."
+                runOnUiThread {
+                    setActionButtonsEnabled(true)
+                    activeBatchRunning = false
+                    prefs.appendLog("VEHICLE", cleanImei, "ALREADY_REGISTERED", msg)
+                    refreshAuditLogs()
+                    setLastStatus(msg)
+                    showPersistentAlreadyAddedBanner("Vehicle Already Registered", msg)
+                    showErrorDialog("Vehicle Already Registered", msg)
+                }
+                return@execute
+            }
+
+            val depotRes = CgmPortalClient.ensureDepotMap(webUserAgent)
+            if (depotRes.sessionExpired) {
+                runOnUiThread {
+                    setActionButtonsEnabled(true)
+                    updateSessionBadge(false)
+                    promptLoginAndResume(PendingResumeKind.VEHICLE_PREFLIGHT)
+                }
+                return@execute
+            }
+
+            runOnUiThread {
+                setActionButtonsEnabled(true)
+                if (!depotRes.ok) {
+                    activeBatchRunning = false
+                    showErrorDialog("District List Error", depotRes.error)
+                    return@runOnUiThread
+                }
+
+                if (pendingVehicleOnlyReg.isEmpty()) {
+                    showVehicleRegDialog(
+                        prefillImei = cleanImei,
+                        allowEditImei = false,
+                        headerNote = "IMEI $cleanImei is available!\nFixed Vehicle fields & dates are auto-filled.\nEnter Vehicle Reg No:",
+                        title = "Add Vehicle",
+                        preloadedDeviceSrNo = deviceSrNoVal,
+                        preloadedDepotMap = depotRes.depotMap
+                    )
+                } else {
+                    proceedWithVehicleEntry(
+                        vehicleReg = pendingVehicleOnlyReg,
+                        imei = cleanImei,
+                        deviceSrNoVal = deviceSrNoVal,
+                        depotMap = depotRes.depotMap
+                    )
+                }
+            }
+        }
+    }
+
+    private fun proceedWithVehicleEntry(
+        vehicleReg: String,
+        imei: String,
+        deviceSrNoVal: String,
+        depotMap: Map<String, Pair<String, String>>
+    ) {
         val entry = runCatching { GpsBullParser.buildVehicleEntry(vehicleReg, imei, rtoMapping) }
             .getOrElse {
+                activeBatchRunning = false
                 showErrorDialog("Invalid Vehicle Input", it.message ?: "Invalid Vehicle Reg or IMEI")
                 return
             }
 
-        currentVehicle = entry
-        lastJsAlert = ""
-        binding.bottomNav.selectedItemId = R.id.nav_browser
-        if (vehicleModalPrefilled) {
-            vehicleModalPrefilled = false
-            updateBrowserStatus("Filling Vehicle Reg ${entry.vehicleReg} (${entry.districtName})...")
-            evalJs(PortalScripts.finishVehicleWithRegJs(entry)) { fillRes ->
-                handleVehicleFillResponse(entry, fillRes)
-            }
+        val resolvedDepot = CgmPortalClient.resolveDepot(entry, depotMap)
+        if (resolvedDepot == null) {
+            activeBatchRunning = false
+            showErrorDialog(
+                "District Not Found",
+                "District '${entry.districtName}' (${entry.rtoCode}) was not found in the portal list."
+            )
             return
         }
-        updateBrowserStatus("Opening Vehicle Master for ${entry.vehicleReg} (${entry.districtName})...")
-        navigateOrReuse(PortalScripts.VEHICLE_MASTER_URL, "/vehiclemaster/viewvehiclemasterlist", WorkflowState.WAIT_LOGIN_FOR_VEHICLE)
+        val (depotId, depotDisplay) = resolvedDepot
+
+        if (binding.switchAutoSubmit.isChecked) {
+            submitVehicleFast(entry, deviceSrNoVal, depotId, depotDisplay)
+        } else {
+            showVehicleReviewDialog(entry, deviceSrNoVal, depotId, depotDisplay)
+        }
+    }
+
+    private fun showVehicleReviewDialog(
+        entry: VehicleEntry,
+        deviceSrNoVal: String,
+        depotId: String,
+        depotDisplay: String
+    ) {
+        val msg = """
+            Vehicle Reg       : ${entry.vehicleReg}
+            Vehicle Type      : ${entry.vehicleTypeName}
+            Device Id (IMEI)  : ${entry.imei}
+            Maker Name        : ${entry.makerName}
+            Fuel Type         : ${entry.fuelTypeName}
+            District (${entry.rtoCode}) : $depotDisplay
+            Install Date      : ${entry.installDate}
+            Warranty End Date : ${entry.warrantyEndDate}
+            Service Type      : ${entry.serviceTypeName}
+        """.trimIndent()
+
+        AlertDialog.Builder(this)
+            .setTitle("Verify Vehicle Master")
+            .setMessage(msg)
+            .setCancelable(false)
+            .setPositiveButton("Submit Vehicle") { _, _ ->
+                submitVehicleFast(entry, deviceSrNoVal, depotId, depotDisplay)
+            }
+            .setNegativeButton("Skip Vehicle") { _, _ ->
+                prefs.appendLog("VEHICLE", "${entry.vehicleReg} (${entry.imei})", "SKIPPED", "Skipped by user")
+                refreshAuditLogs()
+                processNextDevice()
+            }
+            .show()
+    }
+
+    private fun submitVehicleFast(
+        entry: VehicleEntry,
+        deviceSrNoVal: String,
+        depotId: String,
+        depotDisplay: String
+    ) {
+        setActionButtonsEnabled(false)
+        setLastStatus("Submitting Vehicle ${entry.vehicleReg} ($depotDisplay)...")
+
+        ioExecutor.execute {
+            val res = CgmPortalClient.submitVehicle(entry, deviceSrNoVal, depotId, webUserAgent)
+            runOnUiThread {
+                setActionButtonsEnabled(true)
+                when (res.status) {
+                    PortalSubmitResult.Status.SUBMITTED -> {
+                        prefs.appendLog("VEHICLE", "${entry.vehicleReg} (${entry.imei})", "SUBMITTED", "$depotDisplay — ${res.message}")
+                        refreshAuditLogs()
+                        setLastStatus("Vehicle ${entry.vehicleReg} ($depotDisplay) saved!")
+                        Toast.makeText(this, "Vehicle ${entry.vehicleReg} saved!", Toast.LENGTH_LONG).show()
+                        processNextDevice()
+                    }
+                    PortalSubmitResult.Status.ALREADY_REGISTERED -> {
+                        activeBatchRunning = false
+                        prefs.appendLog("VEHICLE", "${entry.vehicleReg} (${entry.imei})", "ALREADY_REGISTERED", res.message)
+                        refreshAuditLogs()
+                        setLastStatus("Vehicle ${entry.vehicleReg}: ${res.message}")
+                        showPersistentAlreadyAddedBanner(
+                            "Vehicle Already Added",
+                            "${entry.vehicleReg} (IMEI ${entry.imei}): ${res.message}"
+                        )
+                        showErrorDialog("Vehicle Already Registered", res.message)
+                    }
+                    PortalSubmitResult.Status.SESSION_EXPIRED -> {
+                        pendingVehicleOnlyImei = entry.imei
+                        pendingVehicleOnlyReg = entry.vehicleReg
+                        updateSessionBadge(false)
+                        promptLoginAndResume(PendingResumeKind.VEHICLE_PREFLIGHT)
+                    }
+                    else -> {
+                        activeBatchRunning = false
+                        prefs.appendLog("VEHICLE", "${entry.vehicleReg} (${entry.imei})", "ERROR", res.message)
+                        refreshAuditLogs()
+                        setLastStatus("Vehicle ${entry.vehicleReg} error: ${res.message}")
+                        showErrorDialog("Vehicle Submission Error", res.message)
+                    }
+                }
+            }
+        }
     }
 
     private fun showVehicleRegDialog(
         prefillImei: String,
         allowEditImei: Boolean,
         headerNote: String,
-        title: String = "Add Vehicle"
+        title: String = "Add Vehicle",
+        preloadedDeviceSrNo: String? = null,
+        preloadedDepotMap: Map<String, Pair<String, String>>? = null
     ) {
         val dialogBinding = DialogVehicleRegBinding.inflate(LayoutInflater.from(this))
         dialogBinding.tvDialogInfo.text = headerNote
@@ -672,696 +880,66 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     prefillImei
                 }
-                if (runMode == RunMode.PC_BRIDGE) {
-                    submitPcVehicle(reg, imei)
+                if (preloadedDeviceSrNo != null && preloadedDepotMap != null) {
+                    proceedWithVehicleEntry(reg, imei, preloadedDeviceSrNo, preloadedDepotMap)
                 } else {
-                    startPhoneVehicleStep(reg, imei)
+                    runVehiclePreflight(imei, reg)
                 }
             }
             .setNegativeButton("Skip") { _, _ ->
-                if (runMode == RunMode.PHONE_WEBVIEW) {
-                    if (vehicleModalPrefilled) {
-                        vehicleModalPrefilled = false
-                        evalJs(PortalScripts.clickCancelJs()) { runNextPhoneDevice() }
-                    } else {
-                        runNextPhoneDevice()
-                    }
-                } else if (pendingDevices.isNotEmpty()) {
-                    runNextPcDevice()
+                if (activeBatchRunning) {
+                    processNextDevice()
+                } else {
+                    setLastStatus("Vehicle skipped.")
                 }
             }
             .show()
     }
 
-    private fun loadPortalUrlIfNeeded(targetUrl: String, targetFragment: String) {
-        val currentUrl = binding.webView.url?.lowercase().orEmpty()
-        if (currentUrl.contains(targetFragment)) return
-        val now = System.currentTimeMillis()
-        if (isWebViewLoadingPage && pendingNavUrl == targetUrl && now - pendingNavStartedAtMs < 10_000L) {
-            return
-        }
-        pendingNavUrl = targetUrl
-        pendingNavTargetFragment = targetFragment
-        pendingNavStartedAtMs = now
-        isWebViewLoadingPage = true
-        binding.webView.loadUrl(targetUrl)
-    }
-
-    private fun navigateOrReuse(targetUrl: String, targetFragment: String, targetState: WorkflowState) {
-        loadPortalUrlIfNeeded(targetUrl, targetFragment)
-        enterState(targetState)
-    }
-
-    private fun enterState(newState: WorkflowState) {
-        activePollRunnable?.let { handler.removeCallbacks(it) }
-        workflowState = newState
-        stateStartMs = System.currentTimeMillis()
-        submitModalClosedAtMs = 0L
-        scheduleNextPoll(20L)
-    }
-
-    private fun scheduleNextPoll(delayMs: Long) {
-        val runnable = Runnable { pollWorkflowStep() }
-        activePollRunnable = runnable
-        handler.postDelayed(runnable, delayMs)
-    }
-
-    private fun pollWorkflowStep() {
-        val state = workflowState
-        if (state == WorkflowState.IDLE) return
-
-        val elapsed = System.currentTimeMillis() - stateStartMs
-        val isLoginWait = state == WorkflowState.WAIT_LOGIN_FOR_DEVICE ||
-            state == WorkflowState.WAIT_LOGIN_FOR_VEHICLE ||
-            state == WorkflowState.PREFILL_VEHICLE_LOGIN
-        if (!isLoginWait && elapsed > 30_000L) {
-            workflowState = WorkflowState.IDLE
-            binding.reviewActionBar.visibility = View.GONE
-            updateBrowserStatus("Timed out waiting on step $state.")
-            showErrorDialog("Automation Timeout", "Timed out waiting for portal modal/page ($state).")
-            return
-        }
-
-        when (state) {
-            WorkflowState.WAIT_LOGIN_FOR_DEVICE -> {
-                handleLoginOrPageNavigation(
-                    targetUrl = PortalScripts.DEVICE_MASTER_URL,
-                    targetFragment = "/devicemaster/viewdevicelist",
-                    statusWhenReady = "Opening Add device modal...",
-                    nextModalState = WorkflowState.WAIT_DEVICE_MODAL
-                )
-            }
-
-            WorkflowState.WAIT_DEVICE_MODAL -> {
-                val device = currentDevice ?: return
-                evalJs(PortalScripts.fillDeviceModalJs(device)) { fillRes ->
-                    if (fillRes.optBoolean("retry", false)) {
-                        scheduleNextPoll(120L)
-                        return@evalJs
-                    }
-                    if (!fillRes.optBoolean("ok", false)) {
-                        val err = fillRes.optString("error", "Device form verification failed")
-                        workflowState = WorkflowState.IDLE
-                        prefs.appendLog("PHONE DEVICE", device.imei, "ERROR", err)
-                        showErrorDialog("Device Form Error", err)
-                        return@evalJs
-                    }
-
-                    if (binding.switchAutoSubmit.isChecked) {
-                        updateBrowserStatus("Device filled & verified — submitting ${device.imei}...")
-                        triggerModalSubmit()
-                    } else {
-                        updateBrowserStatus("Device ${device.imei} filled — review & tap Submit Form.")
-                        binding.reviewActionBar.visibility = View.VISIBLE
-                        enterState(WorkflowState.WAIT_DEVICE_REVIEW)
-                    }
+    private fun refreshSessionStatusAsync(quiet: Boolean) {
+        ioExecutor.execute {
+            val res = CgmPortalClient.fetchUnassignedDevices(webUserAgent)
+            runOnUiThread {
+                updateSessionBadge(!res.sessionExpired && res.ok)
+                if (!quiet && res.sessionExpired) {
+                    setLastStatus("Session expired — open Portal Browser to solve CAPTCHA.")
                 }
-            }
-
-            WorkflowState.WAIT_DEVICE_REVIEW -> {
-                // Detect if user manually tapped Submit or Cancel directly inside the WebView
-                evalJs(PortalScripts.checkModalStatusJs()) { json ->
-                    val submitState = json.optJSONObject("submitState")
-                    val dataCode = submitState?.optString("dataCode", "") ?: ""
-                    val serverErr = submitState?.optString("errors", "") ?: ""
-                    val httpErr = submitState?.optString("httpError", "") ?: ""
-                    val sessionExpired = submitState?.optBoolean("sessionExpired", false) == true
-                    val alertLower = lastJsAlert.lowercase()
-
-                    when {
-                        sessionExpired -> {
-                            updateBrowserStatus("Session expired — please log in & solve CAPTCHA.")
-                            binding.webView.loadUrl(PortalScripts.BASE_URL)
-                            enterState(WorkflowState.WAIT_LOGIN_FOR_DEVICE)
-                        }
-                        httpErr.isNotEmpty() || (serverErr.isNotEmpty() && serverErr != "null") -> {
-                            onDeviceSubmitError("Server error: ${httpErr.ifEmpty { serverErr }}")
-                        }
-                        dataCode == "5" || alertLower.contains("sim no") -> {
-                            val msg = lastJsAlert.ifEmpty { "Device SIM no already exists." }
-                            evalJs(PortalScripts.clickCancelJs()) { onDeviceSubmitError(msg) }
-                        }
-                        dataCode == "3" || dataCode == "0" || alertLower.contains("could not") || alertLower.contains("try again") -> {
-                            val msg = lastJsAlert.ifEmpty { "Device could not be inserted." }
-                            evalJs(PortalScripts.clickCancelJs()) { onDeviceSubmitError(msg) }
-                        }
-                        dataCode == "2" || alertLower.contains("already exists") -> {
-                            val alertMsg = lastJsAlert.ifEmpty { "Device already exists." }
-                            evalJs(PortalScripts.clickCancelJs()) {
-                                onDeviceStepCompleted("ALREADY_EXISTS", alertMsg)
-                            }
-                        }
-                        dataCode == "1" -> {
-                            onDeviceStepCompleted("SUBMITTED", lastJsAlert.ifEmpty { "Device inserted successfully." })
-                        }
-                        !json.optBoolean("open", true) -> {
-                            val msg = lastJsAlert.ifEmpty { "Submitted from browser" }
-                            when {
-                                msg.contains("sim no", ignoreCase = true) ||
-                                    msg.contains("could not", ignoreCase = true) ||
-                                    msg.contains("try again", ignoreCase = true) -> onDeviceSubmitError(msg)
-                                msg.contains("already exists", ignoreCase = true) -> onDeviceStepCompleted("ALREADY_EXISTS", msg)
-                                else -> onDeviceStepCompleted("SUBMITTED", msg)
-                            }
-                        }
-                        else -> scheduleNextPoll(250L)
-                    }
-                }
-            }
-
-            WorkflowState.WAIT_DEVICE_SUBMIT_RESULT -> {
-                evalJs(PortalScripts.checkModalStatusJs()) { json ->
-                    val submitState = json.optJSONObject("submitState")
-                    val dataCode = submitState?.optString("dataCode", "") ?: ""
-                    val serverErr = submitState?.optString("errors", "") ?: ""
-                    val httpErr = submitState?.optString("httpError", "") ?: ""
-                    val sessionExpired = submitState?.optBoolean("sessionExpired", false) == true
-
-                    if (sessionExpired) {
-                        updateBrowserStatus("Session expired — please log in & solve CAPTCHA.")
-                        binding.webView.loadUrl(PortalScripts.BASE_URL)
-                        enterState(WorkflowState.WAIT_LOGIN_FOR_DEVICE)
-                        return@evalJs
-                    }
-                    if (httpErr.isNotEmpty() || (serverErr.isNotEmpty() && serverErr != "null")) {
-                        onDeviceSubmitError("Server error: ${httpErr.ifEmpty { serverErr }}")
-                        return@evalJs
-                    }
-
-                    val alertLower = lastJsAlert.lowercase()
-                    if (dataCode == "5" || alertLower.contains("sim no")) {
-                        val msg = lastJsAlert.ifEmpty { "Device SIM no already exists." }
-                        evalJs(PortalScripts.clickCancelJs()) { onDeviceSubmitError(msg) }
-                        return@evalJs
-                    }
-                    if (dataCode == "3" || dataCode == "0" || alertLower.contains("could not") || alertLower.contains("try again")) {
-                        val msg = lastJsAlert.ifEmpty { "Device could not be inserted." }
-                        evalJs(PortalScripts.clickCancelJs()) { onDeviceSubmitError(msg) }
-                        return@evalJs
-                    }
-                    if (dataCode == "2" || alertLower.contains("already exists")) {
-                        val alertMsg = lastJsAlert.ifEmpty { "Device already exists." }
-                        evalJs(PortalScripts.clickCancelJs()) {
-                            onDeviceStepCompleted("ALREADY_EXISTS", alertMsg)
-                        }
-                        return@evalJs
-                    }
-                    if (dataCode == "1") {
-                        onDeviceStepCompleted("SUBMITTED", lastJsAlert.ifEmpty { "Device inserted successfully." })
-                        return@evalJs
-                    }
-
-                    if (!json.optBoolean("open", true)) {
-                        if (lastJsAlert.isEmpty()) {
-                            if (submitModalClosedAtMs == 0L) {
-                                submitModalClosedAtMs = System.currentTimeMillis()
-                                scheduleNextPoll(120L)
-                                return@evalJs
-                            }
-                            if (System.currentTimeMillis() - submitModalClosedAtMs < 250L) {
-                                scheduleNextPoll(80L)
-                                return@evalJs
-                            }
-                        }
-                        val msg = lastJsAlert.ifEmpty { "Submitted" }
-                        when {
-                            msg.contains("sim no", ignoreCase = true) ||
-                                msg.contains("could not", ignoreCase = true) ||
-                                msg.contains("try again", ignoreCase = true) -> onDeviceSubmitError(msg)
-                            msg.contains("already exists", ignoreCase = true) -> onDeviceStepCompleted("ALREADY_EXISTS", msg)
-                            else -> onDeviceStepCompleted("SUBMITTED", msg)
-                        }
-                    } else {
-                        val errs = json.optJSONArray("errors")
-                        if (errs != null && errs.length() > 0 && elapsed > 800L) {
-                            binding.reviewActionBar.visibility = View.VISIBLE
-                            updateBrowserStatus("Validation error: ${errs.optString(0)}")
-                            workflowState = WorkflowState.WAIT_DEVICE_REVIEW
-                        } else {
-                            scheduleNextPoll(90L)
-                        }
-                    }
-                }
-            }
-
-            WorkflowState.PREFILL_VEHICLE_LOGIN -> {
-                handleLoginOrPageNavigation(
-                    targetUrl = PortalScripts.VEHICLE_MASTER_URL,
-                    targetFragment = "/vehiclemaster/viewvehiclemasterlist",
-                    statusWhenReady = "Checking IMEI & pre-filling fixed Vehicle fields...",
-                    nextModalState = WorkflowState.PREFILL_VEHICLE_MODAL
-                )
-            }
-
-            WorkflowState.PREFILL_VEHICLE_MODAL -> {
-                val dev = currentDevice ?: return
-                val dates = GpsBullParser.computeInstallAndWarrantyDates()
-                evalJs(PortalScripts.checkImeiAndPrefillVehicleJs(dev.imei, dates)) { res ->
-                    if (res.optBoolean("retry", false)) {
-                        scheduleNextPoll(120L)
-                        return@evalJs
-                    }
-                    if (res.optBoolean("alreadyRegistered", false)) {
-                        val msg = "Vehicle is already registered — IMEI ${dev.imei} is already assigned to another vehicle. Stopped filling details."
-                        workflowState = WorkflowState.IDLE
-                        vehicleModalPrefilled = false
-                        prefs.appendLog("PHONE VEHICLE", dev.imei, "ALREADY_REGISTERED", msg)
-                        refreshAuditLogs()
-                        updateBrowserStatus("Already Registered: ${dev.imei}")
-                        setLastStatus(msg)
-                        showPersistentAlreadyAddedBanner("Vehicle Already Registered", msg)
-                        showErrorDialog("Vehicle Already Registered", msg)
-                        return@evalJs
-                    }
-                    if (!res.optBoolean("ok", false)) {
-                        val err = res.optString("error", "Failed to prefill Vehicle Master")
-                        workflowState = WorkflowState.IDLE
-                        showErrorDialog("Vehicle Prefill Error", err)
-                        return@evalJs
-                    }
-                    vehicleModalPrefilled = true
-                    workflowState = WorkflowState.IDLE
-                    updateBrowserStatus("Fixed fields & IMEI ${dev.imei} pre-filled! Enter Vehicle Reg No.")
-                    showVehicleRegDialog(
-                        prefillImei = dev.imei,
-                        allowEditImei = false,
-                        title = pendingVehiclePromptTitle,
-                        headerNote = pendingVehiclePromptNote
-                    )
-                }
-            }
-
-            WorkflowState.WAIT_LOGIN_FOR_VEHICLE -> {
-                handleLoginOrPageNavigation(
-                    targetUrl = PortalScripts.VEHICLE_MASTER_URL,
-                    targetFragment = "/vehiclemaster/viewvehiclemasterlist",
-                    statusWhenReady = "Checking Device Id availability in Add Vehicle...",
-                    nextModalState = WorkflowState.WAIT_VEHICLE_MODAL
-                )
-            }
-
-            WorkflowState.WAIT_VEHICLE_MODAL -> {
-                val vehicle = currentVehicle ?: return
-                evalJs(PortalScripts.checkAndFillVehicleModalJs(vehicle)) { fillRes ->
-                    handleVehicleFillResponse(vehicle, fillRes)
-                }
-            }
-
-            WorkflowState.WAIT_VEHICLE_REVIEW -> {
-                if (lastJsAlert.contains("already used", ignoreCase = true)) {
-                    val alertMsg = lastJsAlert
-                    evalJs(PortalScripts.clickCancelJs()) { onVehicleAlertFailure(alertMsg) }
-                    return
-                }
-                evalJs(PortalScripts.checkModalStatusJs()) { json ->
-                    val submitState = json.optJSONObject("submitState")
-                    val dataCode = submitState?.optString("dataCode", "") ?: ""
-                    val serverErr = submitState?.optString("errors", "") ?: ""
-                    val httpErr = submitState?.optString("httpError", "") ?: ""
-                    val sessionExpired = submitState?.optBoolean("sessionExpired", false) == true
-                    val alertLower = lastJsAlert.lowercase()
-
-                    when {
-                        sessionExpired -> {
-                            updateBrowserStatus("Session expired — please log in & solve CAPTCHA.")
-                            binding.webView.loadUrl(PortalScripts.BASE_URL)
-                            enterState(WorkflowState.WAIT_LOGIN_FOR_VEHICLE)
-                        }
-                        httpErr.isNotEmpty() || (serverErr.isNotEmpty() && serverErr != "null") -> {
-                            onVehicleSubmitError("Server error: ${httpErr.ifEmpty { serverErr }}")
-                        }
-                        dataCode == "2" || dataCode == "4" ||
-                            alertLower.contains("already") || alertLower.contains("mapped") || alertLower.contains("used") -> {
-                            val alertMsg = lastJsAlert.ifEmpty {
-                                if (dataCode == "4") "DeviceId Already Mapped with other Vehicle" else "Vehicle already exists."
-                            }
-                            evalJs(PortalScripts.clickCancelJs()) { onVehicleAlertFailure(alertMsg) }
-                        }
-                        dataCode == "5" || dataCode == "3" || dataCode == "0" ||
-                            alertLower.contains("wrong") || alertLower.contains("reason") || alertLower.contains("try after") -> {
-                            val errMsg = lastJsAlert.ifEmpty { "Vehicle submission failed (code $dataCode)." }
-                            evalJs(PortalScripts.clickCancelJs()) { onVehicleSubmitError(errMsg) }
-                        }
-                        dataCode == "1" -> {
-                            onVehicleStepCompleted("SUBMITTED", lastJsAlert.ifEmpty { "Vehicle inserted successfully." })
-                        }
-                        !json.optBoolean("open", true) -> {
-                            val msg = lastJsAlert.ifEmpty { "Submitted from browser" }
-                            if (msg.contains("already", ignoreCase = true) || msg.contains("mapped", ignoreCase = true) || msg.contains("used", ignoreCase = true)) {
-                                onVehicleAlertFailure(msg)
-                            } else if (msg.contains("wrong", ignoreCase = true) || msg.contains("reason", ignoreCase = true) || msg.contains("try after", ignoreCase = true)) {
-                                onVehicleSubmitError(msg)
-                            } else {
-                                onVehicleStepCompleted("SUBMITTED", msg)
-                            }
-                        }
-                        else -> scheduleNextPoll(250L)
-                    }
-                }
-            }
-
-            WorkflowState.WAIT_VEHICLE_SUBMIT_RESULT -> {
-                evalJs(PortalScripts.checkModalStatusJs()) { json ->
-                    val submitState = json.optJSONObject("submitState")
-                    val dataCode = submitState?.optString("dataCode", "") ?: ""
-                    val serverErr = submitState?.optString("errors", "") ?: ""
-                    val httpErr = submitState?.optString("httpError", "") ?: ""
-                    val sessionExpired = submitState?.optBoolean("sessionExpired", false) == true
-
-                    if (sessionExpired) {
-                        updateBrowserStatus("Session expired — please log in & solve CAPTCHA.")
-                        binding.webView.loadUrl(PortalScripts.BASE_URL)
-                        enterState(WorkflowState.WAIT_LOGIN_FOR_VEHICLE)
-                        return@evalJs
-                    }
-                    if (httpErr.isNotEmpty() || (serverErr.isNotEmpty() && serverErr != "null")) {
-                        onVehicleSubmitError("Server error: ${httpErr.ifEmpty { serverErr }}")
-                        return@evalJs
-                    }
-
-                    val alertLower = lastJsAlert.lowercase()
-                    if (dataCode == "2" || dataCode == "4" ||
-                        alertLower.contains("already") || alertLower.contains("mapped") || alertLower.contains("used")
-                    ) {
-                        val alertMsg = lastJsAlert.ifEmpty {
-                            if (dataCode == "4") "DeviceId Already Mapped with other Vehicle" else "Vehicle already exists."
-                        }
-                        evalJs(PortalScripts.clickCancelJs()) { onVehicleAlertFailure(alertMsg) }
-                        return@evalJs
-                    }
-                    if (dataCode == "5" || dataCode == "3" || dataCode == "0" ||
-                        alertLower.contains("wrong") || alertLower.contains("reason") || alertLower.contains("try after")
-                    ) {
-                        val errMsg = lastJsAlert.ifEmpty { "Vehicle submission failed (code $dataCode)." }
-                        evalJs(PortalScripts.clickCancelJs()) { onVehicleSubmitError(errMsg) }
-                        return@evalJs
-                    }
-                    if (dataCode == "1") {
-                        onVehicleStepCompleted("SUBMITTED", lastJsAlert.ifEmpty { "Vehicle inserted successfully." })
-                        return@evalJs
-                    }
-
-                    if (!json.optBoolean("open", true)) {
-                        if (lastJsAlert.isEmpty()) {
-                            if (submitModalClosedAtMs == 0L) {
-                                submitModalClosedAtMs = System.currentTimeMillis()
-                                scheduleNextPoll(120L)
-                                return@evalJs
-                            }
-                            if (System.currentTimeMillis() - submitModalClosedAtMs < 250L) {
-                                scheduleNextPoll(80L)
-                                return@evalJs
-                            }
-                        }
-                        val msg = lastJsAlert.ifEmpty { "Submitted" }
-                        when {
-                            msg.contains("already", ignoreCase = true) ||
-                                msg.contains("mapped", ignoreCase = true) ||
-                                msg.contains("used", ignoreCase = true) -> onVehicleAlertFailure(msg)
-                            msg.contains("wrong", ignoreCase = true) ||
-                                msg.contains("reason", ignoreCase = true) ||
-                                msg.contains("try after", ignoreCase = true) -> onVehicleSubmitError(msg)
-                            else -> onVehicleStepCompleted("SUBMITTED", msg)
-                        }
-                    } else {
-                        val errs = json.optJSONArray("errors")
-                        if (errs != null && errs.length() > 0 && elapsed > 800L) {
-                            binding.reviewActionBar.visibility = View.VISIBLE
-                            updateBrowserStatus("Validation error: ${errs.optString(0)}")
-                            workflowState = WorkflowState.WAIT_VEHICLE_REVIEW
-                        } else {
-                            scheduleNextPoll(90L)
-                        }
-                    }
-                }
-            }
-
-            WorkflowState.IDLE -> Unit
-        }
-    }
-
-    private fun handleLoginOrPageNavigation(
-        targetUrl: String,
-        targetFragment: String,
-        statusWhenReady: String,
-        nextModalState: WorkflowState
-    ) {
-        if (isWebViewLoadingPage) {
-            scheduleNextPoll(250L)
-            return
-        }
-        evalJs(PortalScripts.checkPageStateJs()) { json ->
-            val hasLogin = json.optBoolean("hasLogin", false)
-            val hasAdd = json.optBoolean("hasAddBtn", false)
-            val hasLoggedInMenu = json.optBoolean("hasLoggedInMenu", false)
-            val url = json.optString("url")
-
-            when {
-                url.contains(targetFragment) && hasAdd -> {
-                    evalJs(PortalScripts.clickAddNewButtonJs()) { res ->
-                        if (res.optBoolean("pendingClose", false)) {
-                            scheduleNextPoll(60L)
-                        } else if (res.optBoolean("retry", false) || !res.optBoolean("ok", true)) {
-                            scheduleNextPoll(120L)
-                        } else {
-                            updateBrowserStatus(statusWhenReady)
-                            enterState(nextModalState)
-                        }
-                    }
-                }
-                hasLoggedInMenu && !url.contains(targetFragment) -> {
-                    updateBrowserStatus("Logged in — opening portal page...")
-                    loadPortalUrlIfNeeded(targetUrl, targetFragment)
-                    scheduleNextPoll(250L)
-                }
-                hasLogin -> {
-                    updateBrowserStatus("Please enter credentials + CAPTCHA and tap Login.")
-                    scheduleNextPoll(350L)
-                }
-                else -> scheduleNextPoll(250L)
             }
         }
     }
 
-    private fun triggerModalSubmit() {
-        val current = workflowState
-        val nextState = when (current) {
-            WorkflowState.WAIT_DEVICE_MODAL, WorkflowState.WAIT_DEVICE_REVIEW -> WorkflowState.WAIT_DEVICE_SUBMIT_RESULT
-            WorkflowState.WAIT_VEHICLE_MODAL, WorkflowState.WAIT_VEHICLE_REVIEW -> WorkflowState.WAIT_VEHICLE_SUBMIT_RESULT
-            else -> return
-        }
-        binding.reviewActionBar.visibility = View.GONE
-        lastJsAlert = ""
-        evalJs(PortalScripts.clickSubmitJs()) { res ->
-            if (!res.optBoolean("ok", false)) {
-                val err = res.optString("error", "Form validation failed before submit")
-                binding.reviewActionBar.visibility = View.VISIBLE
-                workflowState = if (nextState == WorkflowState.WAIT_DEVICE_SUBMIT_RESULT) {
-                    WorkflowState.WAIT_DEVICE_REVIEW
-                } else {
-                    WorkflowState.WAIT_VEHICLE_REVIEW
-                }
-                updateBrowserStatus("Submit blocked: $err")
-                showErrorDialog("Submission Validation Error", err)
-            } else {
-                enterState(nextState)
-            }
-        }
-    }
-
-    private fun cancelModalAndHandleSkip() {
-        binding.reviewActionBar.visibility = View.GONE
-        val wasDevice = workflowState == WorkflowState.WAIT_DEVICE_REVIEW
-        val wasVehicle = workflowState == WorkflowState.WAIT_VEHICLE_REVIEW
-        workflowState = WorkflowState.IDLE
-        activePollRunnable?.let { handler.removeCallbacks(it) }
-
-        evalJs(PortalScripts.clickCancelJs()) {
-            if (wasDevice) {
-                currentDevice?.let { dev ->
-                    prefs.appendLog("PHONE DEVICE", dev.imei, "SKIPPED", "Cancelled by user")
-                    showVehicleRegDialog(
-                        prefillImei = dev.imei,
-                        allowEditImei = false,
-                        headerNote = "Device skipped. Still add Vehicle for IMEI ${dev.imei}?"
-                    )
-                }
-            } else if (wasVehicle) {
-                currentVehicle?.let { v ->
-                    prefs.appendLog("PHONE VEHICLE", v.vehicleReg, "SKIPPED", "Cancelled by user")
-                }
-                runNextPhoneDevice()
-            }
-        }
-    }
-
-    private fun onDeviceStepCompleted(status: String, note: String) {
-        activePollRunnable?.let { handler.removeCallbacks(it) }
-        binding.reviewActionBar.visibility = View.GONE
-        workflowState = WorkflowState.IDLE
-        lastJsAlert = ""
-
-        val dev = currentDevice ?: return
-        prefs.appendLog("PHONE DEVICE", dev.imei, status, note)
-        refreshAuditLogs()
-        setLastStatus("Device ${dev.imei}: $status — $note")
-
-        val isAlreadyAdded = status == "ALREADY_EXISTS"
-        if (isAlreadyAdded) {
-            showPersistentAlreadyAddedBanner(
-                "Device Already Added",
-                "IMEI ${dev.imei} — $note"
-            )
-            Toast.makeText(
-                this,
-                "Notice: Device ${dev.imei} is already added in Device Masters!",
-                Toast.LENGTH_LONG
-            ).show()
-            updateBrowserStatus("Notice: Device ${dev.imei} is already added!")
-        }
-
-        if (dev.vehicleReg.isNotEmpty()) {
-            startPhoneVehicleStep(dev.vehicleReg, dev.imei)
+    private fun updateSessionBadge(loggedIn: Boolean) {
+        isPortalLoggedIn = loggedIn
+        if (loggedIn) {
+            binding.tvSessionBadge.setTextColor(getColor(R.color.cgm_success))
+            binding.tvSessionBadge.text = "Portal Logged In (Fast Direct Mode)"
         } else {
-            pendingVehiclePromptTitle = if (isAlreadyAdded) "Device Already Added — Add Vehicle" else "Add Vehicle"
-            pendingVehiclePromptNote = if (isAlreadyAdded) {
-                "Device ${dev.imei} is already added in Device Masters.\nFixed Vehicle fields are pre-filled — enter Vehicle Reg No:"
-            } else {
-                "Device ${dev.imei} submitted!\nFixed Vehicle fields are pre-filled — enter Vehicle Reg No:"
-            }
-            vehicleModalPrefilled = false
-            updateBrowserStatus(
-                if (isAlreadyAdded) {
-                    "Device ${dev.imei} already added! Pre-filling Vehicle Master..."
-                } else {
-                    "Opening Vehicle Master to prefill for ${dev.imei}..."
-                }
-            )
-            navigateOrReuse(PortalScripts.VEHICLE_MASTER_URL, "/vehiclemaster/viewvehiclemasterlist", WorkflowState.PREFILL_VEHICLE_LOGIN)
+            binding.tvSessionBadge.setTextColor(getColor(R.color.cgm_warning))
+            binding.tvSessionBadge.text = "CAPTCHA Login Required (tap Open Browser)"
         }
     }
 
-    private fun handleVehicleFillResponse(vehicle: VehicleEntry, fillRes: JSONObject) {
-        if (fillRes.optBoolean("retry", false)) {
-            if (workflowState == WorkflowState.WAIT_VEHICLE_MODAL) {
-                scheduleNextPoll(120L)
-            } else {
-                handler.postDelayed({
-                    evalJs(PortalScripts.finishVehicleWithRegJs(vehicle)) { retryRes ->
-                        handleVehicleFillResponse(vehicle, retryRes)
-                    }
-                }, 120L)
-            }
-            return
-        }
-        if (fillRes.optBoolean("alreadyRegistered", false)) {
-            val msg = "Vehicle is already registered — IMEI ${vehicle.imei} is already assigned to another vehicle. Stopped filling details."
-            workflowState = WorkflowState.IDLE
-            binding.reviewActionBar.visibility = View.GONE
-            prefs.appendLog("PHONE VEHICLE", "${vehicle.vehicleReg} (${vehicle.imei})", "ALREADY_REGISTERED", msg)
-            refreshAuditLogs()
-            updateBrowserStatus("Already Registered: ${vehicle.imei}")
-            setLastStatus(msg)
-            showPersistentAlreadyAddedBanner("Vehicle Already Registered", msg)
-            showErrorDialog("Vehicle Already Registered", msg)
-            return
-        }
-
-        if (!fillRes.optBoolean("ok", false)) {
-            val err = fillRes.optString("error", "Vehicle form verification failed")
-            workflowState = WorkflowState.IDLE
-            prefs.appendLog("PHONE VEHICLE", vehicle.vehicleReg, "ERROR", err)
-            showErrorDialog("Vehicle Form Error", err)
-            return
-        }
-
-        val district = fillRes.optString("district", vehicle.districtName)
-        if (binding.switchAutoSubmit.isChecked) {
-            updateBrowserStatus("Vehicle ${vehicle.vehicleReg} ($district) filled — submitting...")
-            triggerModalSubmit()
-        } else {
-            updateBrowserStatus("Vehicle ${vehicle.vehicleReg} ($district) filled — review & tap Submit Form.")
-            binding.reviewActionBar.visibility = View.VISIBLE
-            enterState(WorkflowState.WAIT_VEHICLE_REVIEW)
-        }
-    }
-
-    private fun onDeviceSubmitError(errMsg: String) {
-        activePollRunnable?.let { handler.removeCallbacks(it) }
-        binding.reviewActionBar.visibility = View.GONE
-        workflowState = WorkflowState.IDLE
-
-        val dev = currentDevice ?: return
-        prefs.appendLog("PHONE DEVICE", dev.imei, "ERROR", errMsg)
-        refreshAuditLogs()
-        setLastStatus("Device ${dev.imei} error: $errMsg")
-        updateBrowserStatus("Device error: $errMsg")
-        showErrorDialog("Device Submission Error", errMsg)
-    }
-
-    private fun onVehicleSubmitError(errMsg: String) {
-        activePollRunnable?.let { handler.removeCallbacks(it) }
-        binding.reviewActionBar.visibility = View.GONE
-        workflowState = WorkflowState.IDLE
-
-        val v = currentVehicle ?: return
-        prefs.appendLog("PHONE VEHICLE", "${v.vehicleReg} (${v.imei})", "ERROR", errMsg)
-        refreshAuditLogs()
-        setLastStatus("Vehicle ${v.vehicleReg} error: $errMsg")
-        updateBrowserStatus("Vehicle error: $errMsg")
-        showErrorDialog("Vehicle Submission Error", errMsg)
-    }
-
-    private fun onVehicleAlertFailure(alertMsg: String) {
-        activePollRunnable?.let { handler.removeCallbacks(it) }
-        binding.reviewActionBar.visibility = View.GONE
-        workflowState = WorkflowState.IDLE
-
-        val v = currentVehicle ?: return
-        prefs.appendLog("PHONE VEHICLE", "${v.vehicleReg} (${v.imei})", "ALREADY_REGISTERED", alertMsg)
-        refreshAuditLogs()
-        setLastStatus("Vehicle ${v.vehicleReg}: $alertMsg")
-        updateBrowserStatus("Vehicle warning: $alertMsg")
-        showPersistentAlreadyAddedBanner(
-            "Vehicle Already Added",
-            "${v.vehicleReg} (IMEI ${v.imei}): $alertMsg"
-        )
-        showErrorDialog("Vehicle Already Registered", alertMsg)
-    }
-
-    private fun onVehicleStepCompleted(status: String, note: String) {
-        activePollRunnable?.let { handler.removeCallbacks(it) }
-        binding.reviewActionBar.visibility = View.GONE
-        workflowState = WorkflowState.IDLE
-        lastJsAlert = ""
-
-        val v = currentVehicle ?: return
-        prefs.appendLog("PHONE VEHICLE", "${v.vehicleReg} (${v.imei})", status, note)
-        refreshAuditLogs()
-        setLastStatus("Vehicle ${v.vehicleReg}: $status — $note")
-        updateBrowserStatus("Vehicle ${v.vehicleReg} saved!")
-        Toast.makeText(this, "Vehicle ${v.vehicleReg} saved!", Toast.LENGTH_LONG).show()
-        runNextPhoneDevice()
+    private fun setActionButtonsEnabled(enabled: Boolean) {
+        binding.btnStartWorkflow.isEnabled = enabled
+        binding.btnVehicleOnly.isEnabled = enabled
     }
 
     private fun getAppVersionName(): String {
         return runCatching {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.10.0"
-        }.getOrDefault("1.10.0")
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.0.0"
+        }.getOrDefault("2.0.0")
     }
 
     private fun checkForUpdatesFromUi() {
         val token = binding.etGithubToken.text?.toString().orEmpty().trim()
         prefs.githubToken = token
-        val bridgeUrl = binding.etPcBridgeUrl.text?.toString().orEmpty().trim()
-        prefs.pcBridgeUrl = bridgeUrl
         val currentVersion = getAppVersionName()
 
         binding.btnCheckUpdates.isEnabled = false
         binding.tvUpdateStatus.text = "Checking for updates..."
 
         ioExecutor.execute {
-            val info = UpdateManager.checkForUpdates(currentVersion, bridgeUrl, token)
+            val info = UpdateManager.checkForUpdates(currentVersion, token)
             runOnUiThread {
                 binding.btnCheckUpdates.isEnabled = true
                 binding.tvUpdateStatus.text = info.message
@@ -1387,9 +965,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showUpdateAvailableDialog(info: UpdateInfo, token: String) {
-        val msg = "New version v${info.latestVersion} found via ${info.source} (installed: v${info.currentVersion}).\n\n${info.releaseNotes}".trim()
+        val msg = "New version v${info.latestVersion} found via ${info.source} (current v${info.currentVersion}).\n\n${info.releaseNotes.take(400)}"
         AlertDialog.Builder(this)
-            .setTitle("Update Available")
+            .setTitle("Update Available (v${info.latestVersion})")
             .setMessage(msg)
             .setPositiveButton("Download & Install") { _, _ ->
                 binding.tvUpdateStatus.text = "Downloading v${info.latestVersion}..."
@@ -1412,21 +990,19 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun evalJs(script: String, onResult: (JSONObject) -> Unit) {
-        binding.webView.evaluateJavascript(script) { raw ->
-            val obj = parseJsJsonResult(raw)
-            onResult(obj)
-        }
-    }
-
     private fun parseJsJsonResult(raw: String?): JSONObject {
-        if (raw == null || raw == "null") return JSONObject()
+        if (raw.isNullOrBlank() || raw == "null") return JSONObject()
         val unquoted = if (raw.startsWith("\"") && raw.endsWith("\"")) {
-            runCatching { JSONObject("{\"v\":$raw}").getString("v") }.getOrElse { raw }
+            JSONObject("{\"v\":$raw}").optString("v", "{}")
         } else {
             raw
         }
         return runCatching { JSONObject(unquoted) }.getOrElse { JSONObject() }
+    }
+
+    private fun shortUrl(url: String?): String {
+        if (url.isNullOrBlank()) return "portal"
+        return url.removePrefix("https://vtmscgm.gujarat.gov.in").ifEmpty { "/" }
     }
 
     private fun updateBrowserStatus(text: String) {
@@ -1504,20 +1080,8 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun reconstructMinimalBlock(d: DeviceEntry): String = """
-        UID: ${d.uid}
-        Vahan: ${d.vahan}
-        IMEI: ${d.imei}
-        ICCID: ${d.iccid}
-        Phone 1: ${if (d.esim1ProviderName == "Airtel") d.esim1Number else if (d.esim2ProviderName == "Airtel") d.esim2Number else "0000000000"}
-        Phone 2: ${if (d.esim1ProviderName == "BSNL") d.esim1Number else if (d.esim2ProviderName == "BSNL") d.esim2Number else "0000000000"}
-        Phone 3: ${if (d.esim1ProviderName == "Vodafone") d.esim1Number else if (d.esim2ProviderName == "Vodafone") d.esim2Number else "0000000000"}
-        Billing Network: ${d.billingNetwork}
-    """.trimIndent()
-
     override fun onDestroy() {
         handler.removeCallbacks(keepAliveRunnable)
-        activePollRunnable?.let { handler.removeCallbacks(it) }
         ioExecutor.shutdownNow()
         super.onDestroy()
     }

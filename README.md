@@ -18,7 +18,7 @@ Automates **Masters → Device Masters (`Add device`)** and **Masters → Vehicl
 - **PC Wi-Fi Bridge (for Android APK):** Double-click [run_bridge.bat](run_bridge.bat) (or `npm run bridge`)
 
 ## Android App (`android-app/`)
-- **Prebuilt APK (`v1.10.0`):** [apk/CGM-Automation-v1.10.0.apk](apk/CGM-Automation-v1.10.0.apk)
+- **Prebuilt APK (`v2.0.0` — standalone mobile, direct fast mode):** [apk/CGM-Automation-v2.0.0.apk](apk/CGM-Automation-v2.0.0.apk)
 - Includes a built-in `WebView` browser mode (runs directly on the phone) and a PC Wi-Fi Bridge mode (`pc_bridge.js`).
 - Build APK locally with `./gradlew assembleDebug` inside `android-app/` (outputs `app/build/outputs/apk/debug/app-debug.apk`).
 

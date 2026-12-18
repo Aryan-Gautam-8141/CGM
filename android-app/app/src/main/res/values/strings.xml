@@ -2,5 +2,5 @@
     <string name="app_name">CGM Automation</string>
     <string name="tab_automation">Automation</string>
     <string name="tab_browser">Portal Browser</string>
-    <string name="tab_settings">PC &amp; Log</string>
+    <string name="tab_settings">Updates &amp; Log</string>
 </resources>

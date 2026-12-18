@@ -1,10 +1,5 @@
 package com.ddr.cgmautomation.model
 
-enum class RunMode {
-    PHONE_WEBVIEW,
-    PC_BRIDGE
-}
-
 data class NetworkSlot(
     val providerName: String,
     val providerValue: String,
@@ -72,11 +67,4 @@ data class VehicleEntry(
     val warrantyEndDate: String,
     val installParts: DateParts,
     val warrantyParts: DateParts
-)
-
-data class BridgeResponse(
-    val ok: Boolean,
-    val status: String,
-    val message: String,
-    val district: String = ""
 )

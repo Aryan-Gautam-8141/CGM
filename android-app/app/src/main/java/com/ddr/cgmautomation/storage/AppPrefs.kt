@@ -10,10 +10,6 @@ import java.util.Locale
 class AppPrefs(context: Context) {
     private val prefs = context.getSharedPreferences("cgm_prefs", Context.MODE_PRIVATE)
 
-    var pcBridgeUrl: String
-        get() = prefs.getString("pc_bridge_url", "http://192.168.1.10:8787") ?: "http://192.168.1.10:8787"
-        set(value) = prefs.edit().putString("pc_bridge_url", value.trim()).apply()
-
     var autoSubmit: Boolean
         get() = prefs.getBoolean("auto_submit", false)
         set(value) = prefs.edit().putBoolean("auto_submit", value).apply()

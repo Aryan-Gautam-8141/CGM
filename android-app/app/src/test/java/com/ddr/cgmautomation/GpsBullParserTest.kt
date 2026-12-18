@@ -1,5 +1,8 @@
 package com.ddr.cgmautomation
 
+import com.ddr.cgmautomation.model.DateParts
+import com.ddr.cgmautomation.network.CgmPortalClient
+import com.ddr.cgmautomation.network.PortalSubmitResult
 import com.ddr.cgmautomation.parser.GpsBullParser
 import com.ddr.cgmautomation.parser.RtoMapping
 import com.ddr.cgmautomation.update.UpdateManager
@@ -107,5 +110,29 @@ class GpsBullParserTest {
         assertTrue(UpdateManager.compareVersions("1.5.0", "1.4.0") > 0)
         assertTrue(UpdateManager.compareVersions("v1.5.0", "1.5.0") == 0)
         assertTrue(UpdateManager.compareVersions("1.4.2", "1.5.0") < 0)
+    }
+
+    @Test
+    fun parsesPortalResponsesAndExtractsDepotMap() {
+        val d1 = CgmPortalClient.parseDeviceResponse("""{"Data":["1"],"Errors":null}""")
+        assertEquals(PortalSubmitResult.Status.SUBMITTED, d1.status)
+        val d2 = CgmPortalClient.parseDeviceResponse("""{"Data":["2"],"Errors":null}""")
+        assertEquals(PortalSubmitResult.Status.ALREADY_EXISTS, d2.status)
+        val d5 = CgmPortalClient.parseDeviceResponse("""{"Data":["5"],"Errors":null}""")
+        assertEquals(PortalSubmitResult.Status.ERROR, d5.status)
+
+        val v1 = CgmPortalClient.parseVehicleResponse("""{"Data":["1"],"Errors":null}""")
+        assertEquals(PortalSubmitResult.Status.SUBMITTED, v1.status)
+        val v2 = CgmPortalClient.parseVehicleResponse("""{"Data":["2"],"Errors":null}""")
+        assertEquals(PortalSubmitResult.Status.ALREADY_REGISTERED, v2.status)
+        val v4 = CgmPortalClient.parseVehicleResponse("""{"Data":["4"],"Errors":null}""")
+        assertEquals(PortalSubmitResult.Status.ALREADY_REGISTERED, v4.status)
+
+        assertEquals("12/18/2026 12:00:00 AM", CgmPortalClient.formatPortalDate(DateParts(2026, 12, 18)))
+
+        val escapedHtml = """<script>jQuery("#DepotId").kendoDropDownList({"dataSource":[{"Selected":false,"Text":"BHARUCH","Value":"135"},{"Text":"AHMEDABAD","Value":"147"}]})</script>"""
+        val map = CgmPortalClient.extractDepotMapFromHtml(escapedHtml)
+        assertEquals("135" to "BHARUCH", map["EXACT:BHARUCH"])
+        assertEquals("147" to "AHMEDABAD", map["NORM:AHMEDABAD"])
     }
 }
