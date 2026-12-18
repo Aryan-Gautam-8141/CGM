@@ -2,6 +2,7 @@ package com.ddr.cgmautomation
 
 import com.ddr.cgmautomation.model.DateParts
 import com.ddr.cgmautomation.network.CgmPortalClient
+import com.ddr.cgmautomation.network.Ipv4TunnelProxy
 import com.ddr.cgmautomation.network.PortalSubmitResult
 import com.ddr.cgmautomation.parser.GpsBullParser
 import com.ddr.cgmautomation.parser.RtoMapping
@@ -134,5 +135,7 @@ class GpsBullParserTest {
         val map = CgmPortalClient.extractDepotMapFromHtml(escapedHtml)
         assertEquals("135" to "BHARUCH", map["EXACT:BHARUCH"])
         assertEquals("147" to "AHMEDABAD", map["NORM:AHMEDABAD"])
+
+        assertEquals("vtmscgm.gujarat.gov.in" to 443, Ipv4TunnelProxy.parseConnectTarget("CONNECT vtmscgm.gujarat.gov.in:443 HTTP/1.1"))
     }
 }

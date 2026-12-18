@@ -20,6 +20,7 @@ import android.text.TextWatcher
 import android.view.LayoutInflater
 import android.view.View
 import android.view.inputmethod.InputMethodManager
+import android.webkit.ClientCertRequest
 import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
 import android.webkit.JsResult
@@ -41,12 +42,17 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.webkit.ProxyConfig
+import androidx.webkit.ProxyController
+import androidx.webkit.WebSettingsCompat
+import androidx.webkit.WebViewFeature
 import com.ddr.cgmautomation.browser.PortalScripts
 import com.ddr.cgmautomation.databinding.ActivityMainBinding
 import com.ddr.cgmautomation.databinding.DialogVehicleRegBinding
 import com.ddr.cgmautomation.model.DeviceEntry
 import com.ddr.cgmautomation.model.VehicleEntry
 import com.ddr.cgmautomation.network.CgmPortalClient
+import com.ddr.cgmautomation.network.Ipv4TunnelProxy
 import com.ddr.cgmautomation.network.PortalSubmitResult
 import com.ddr.cgmautomation.parser.GpsBullParser
 import com.ddr.cgmautomation.parser.RtoMapping
@@ -76,6 +82,8 @@ class MainActivity : AppCompatActivity() {
 
     private var webUserAgent: String = MOBILE_CHROME_UA
     private var isPortalLoggedIn: Boolean = false
+    private var lastMainFrameError: String = ""
+    private var ipv4RelayApplied: Boolean = false
     private var pendingResumeKind: PendingResumeKind = PendingResumeKind.NONE
     private var pendingDevices: MutableList<DeviceEntry> = mutableListOf()
     private var pendingVehicleOnlyImei: String = ""
@@ -165,6 +173,9 @@ class MainActivity : AppCompatActivity() {
             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
         }
         webUserAgent = binding.webView.settings.userAgentString ?: MOBILE_CHROME_UA
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.SAFE_BROWSING_ENABLE)) {
+            WebSettingsCompat.setSafeBrowsingEnabled(binding.webView.settings, false)
+        }
 
         binding.webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
@@ -179,6 +190,7 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
+                lastMainFrameError = ""
                 binding.browserProgressBar.visibility = View.VISIBLE
                 binding.browserProgressBar.progress = 15
                 updateBrowserStatus("Loading ${shortUrl(url)}...")
@@ -189,6 +201,9 @@ class MainActivity : AppCompatActivity() {
                 binding.browserProgressBar.visibility = View.GONE
                 val lowerUrl = url?.lowercase().orEmpty()
                 if (!lowerUrl.startsWith("http")) return
+                if (lastMainFrameError.isNotEmpty()) {
+                    return
+                }
                 CookieManager.getInstance().flush()
 
                 if (lowerUrl.contains("/devicemaster/") || lowerUrl.contains("/vehiclemaster/")) {
@@ -223,8 +238,28 @@ class MainActivity : AppCompatActivity() {
                 super.onReceivedError(view, request, error)
                 if (request?.isForMainFrame == true) {
                     binding.browserProgressBar.visibility = View.GONE
+                    val code = error?.errorCode ?: 0
                     val desc = error?.description?.toString().orEmpty().ifEmpty { "Network error" }
-                    updateBrowserStatus("Browser load error (${error?.errorCode}): $desc — tap Reload.")
+                    lastMainFrameError = "Browser error ($code): $desc"
+                    updateBrowserStatus("$lastMainFrameError — recovering...")
+
+                    val isConnAbort = desc.contains("ABORTED", ignoreCase = true) ||
+                        desc.contains("RESET", ignoreCase = true) ||
+                        desc.contains("TIMED_OUT", ignoreCase = true) ||
+                        desc.contains("UNREACHABLE", ignoreCase = true) ||
+                        desc.contains("FAILED", ignoreCase = true) ||
+                        code == ERROR_CONNECT || code == ERROR_TIMEOUT || code == ERROR_IO || code == ERROR_HOST_LOOKUP
+
+                    if (isConnAbort && !ipv4RelayApplied && WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+                        enableIpv4ProxyAndReload(request.url?.toString() ?: PortalScripts.BASE_URL)
+                    } else {
+                        ioExecutor.execute {
+                            val diag = CgmPortalClient.testPortalReachability(webUserAgent)
+                            runOnUiThread {
+                                updateBrowserStatus("$lastMainFrameError | $diag")
+                            }
+                        }
+                    }
                 }
             }
 
@@ -240,14 +275,19 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
+            override fun onReceivedClientCertRequest(view: WebView?, request: ClientCertRequest?) {
+                request?.ignore()
+            }
+
             override fun onReceivedSslError(
                 view: WebView?,
                 handler: SslErrorHandler?,
                 error: SslError?
             ) {
                 handler?.cancel()
+                lastMainFrameError = "SSL error (${error?.primaryError})"
                 binding.browserProgressBar.visibility = View.GONE
-                updateBrowserStatus("SSL error (${error?.primaryError}): certificate check failed.")
+                updateBrowserStatus("$lastMainFrameError: certificate check failed.")
             }
         }
 
@@ -379,11 +419,20 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnBrowserHome.setOnClickListener {
+            lastMainFrameError = ""
+            binding.webView.clearCache(false)
             binding.webView.loadUrl(PortalScripts.BASE_URL)
         }
 
         binding.btnBrowserReload.setOnClickListener {
-            binding.webView.reload()
+            if (lastMainFrameError.isNotEmpty() && !ipv4RelayApplied && WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+                enableIpv4ProxyAndReload(PortalScripts.BASE_URL)
+            } else if (lastMainFrameError.isNotEmpty()) {
+                lastMainFrameError = ""
+                binding.webView.loadUrl(PortalScripts.BASE_URL)
+            } else {
+                binding.webView.reload()
+            }
         }
 
         binding.btnBackToAutomation.setOnClickListener {
@@ -1125,8 +1174,37 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun enableIpv4ProxyAndReload(targetUrl: String) {
+        if (ipv4RelayApplied) return
+        ipv4RelayApplied = true
+        updateBrowserStatus("Switching WebView to direct IPv4 tunnel...")
+
+        ioExecutor.execute {
+            runCatching {
+                val port = Ipv4TunnelProxy.ensureStarted()
+                val cfg = ProxyConfig.Builder()
+                    .addProxyRule("127.0.0.1:$port")
+                    .build()
+                runOnUiThread {
+                    ProxyController.getInstance().setProxyOverride(
+                        cfg,
+                        ContextCompat.getMainExecutor(this)
+                    ) {
+                        lastMainFrameError = ""
+                        binding.webView.loadUrl(targetUrl)
+                    }
+                }
+            }.onFailure { err ->
+                runOnUiThread {
+                    updateBrowserStatus("IPv4 tunnel setup failed: ${err.message}")
+                }
+            }
+        }
+    }
+
     override fun onDestroy() {
         handler.removeCallbacks(keepAliveRunnable)
+        Ipv4TunnelProxy.stop()
         ioExecutor.shutdownNow()
         super.onDestroy()
     }

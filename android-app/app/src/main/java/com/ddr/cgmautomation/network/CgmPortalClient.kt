@@ -10,9 +10,14 @@ import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.net.URL
 import java.net.URLEncoder
 import java.util.Locale
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLSocketFactory
 
 data class UnassignedDevicesResult(
     val ok: Boolean,
@@ -79,6 +84,24 @@ object CgmPortalClient {
 
     fun clearSessionCaches() {
         cachedDepotMap = emptyMap()
+    }
+
+    fun testPortalReachability(userAgent: String): String {
+        return runCatching {
+            val addr = Ipv4TunnelProxy.resolvePreferIpv4("vtmscgm.gujarat.gov.in").hostAddress
+            val res = httpRequest(
+                urlStr = BASE_URL,
+                method = "GET",
+                cookie = CookieManager.getInstance().getCookie(BASE_URL).orEmpty(),
+                userAgent = userAgent,
+                referer = BASE_URL,
+                body = null,
+                ajax = false
+            )
+            "IPv4 ($addr) HTTP ${res.code} (${res.body.length} bytes)"
+        }.getOrElse { err ->
+            "IPv4 check failed: ${err.javaClass.simpleName}: ${err.message}"
+        }
     }
 
     fun fetchUnassignedDevices(userAgent: String): UnassignedDevicesResult {
@@ -486,6 +509,35 @@ object CgmPortalClient {
 
     private data class HttpRes(val code: Int, val body: String, val sessionExpired: Boolean)
 
+    private val ipv4SslSocketFactory: SSLSocketFactory by lazy {
+        val delegate = HttpsURLConnection.getDefaultSSLSocketFactory()
+        object : SSLSocketFactory() {
+            override fun getDefaultCipherSuites(): Array<String> = delegate.defaultCipherSuites
+            override fun getSupportedCipherSuites(): Array<String> = delegate.supportedCipherSuites
+
+            override fun createSocket(s: Socket?, host: String?, port: Int, autoClose: Boolean): Socket =
+                delegate.createSocket(s, host, port, autoClose)
+
+            override fun createSocket(host: String, port: Int): Socket {
+                val raw = Socket()
+                raw.connect(InetSocketAddress(Ipv4TunnelProxy.resolvePreferIpv4(host), port), 8000)
+                return delegate.createSocket(raw, host, port, true)
+            }
+
+            override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket {
+                val raw = Socket()
+                raw.bind(InetSocketAddress(localHost, localPort))
+                raw.connect(InetSocketAddress(Ipv4TunnelProxy.resolvePreferIpv4(host), port), 8000)
+                return delegate.createSocket(raw, host, port, true)
+            }
+
+            override fun createSocket(host: InetAddress, port: Int): Socket = delegate.createSocket(host, port)
+
+            override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket =
+                delegate.createSocket(address, port, localAddress, localPort)
+        }
+    }
+
     private fun httpRequest(
         urlStr: String,
         method: String,
@@ -496,6 +548,9 @@ object CgmPortalClient {
         ajax: Boolean
     ): HttpRes {
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            if (this is HttpsURLConnection) {
+                sslSocketFactory = ipv4SslSocketFactory
+            }
             requestMethod = method
             instanceFollowRedirects = false
             connectTimeout = 8000
