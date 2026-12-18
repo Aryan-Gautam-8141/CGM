@@ -11,7 +11,7 @@ object PortalScripts {
     fun checkLoginStateJs(): String = """
         (function() {
             var url = (window.location.href || '').toLowerCase();
-            var hasLogin = !!document.querySelector('input[type="password"], #CaptchaInputText, img[src*="Captcha"]');
+            var hasLogin = !!document.querySelector('input[type="password"], #txtCaptcha, #CaptchaCode, #btnlogin, #CaptchaInputText, img[src*="Captcha"]');
             var hasLoggedInMenu = !!document.querySelector('a[href*="DeviceMaster"], a[href*="VehicleMaster"], a[href*="Logout"], a[href*="LogOff"]');
             return JSON.stringify({
                 url: url,
@@ -25,7 +25,7 @@ object PortalScripts {
     fun keepSessionAliveJs(): String = """
         (function() {
             try {
-                if (!document.querySelector('#CaptchaInputText')) {
+                if (!document.querySelector('#txtCaptcha, #CaptchaInputText, #btnlogin')) {
                     fetch('/VehicleMaster/GetDeviceIdList', { method: 'GET', credentials: 'same-origin', cache: 'no-store' }).catch(function(){});
                 }
             } catch (e) {}

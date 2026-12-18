@@ -539,7 +539,9 @@ object CgmPortalClient {
             } else {
                 ""
             }
-            val looksLikeLogin = text.contains("CaptchaInputText", ignoreCase = true) ||
+            val looksLikeLogin = text.contains("txtCaptcha", ignoreCase = true) ||
+                text.contains("CaptchaInputText", ignoreCase = true) ||
+                text.contains("btnlogin", ignoreCase = true) ||
                 (ajax && text.trimStart().startsWith("<"))
             return HttpRes(code, text, sessionExpired = looksLikeLogin)
         } finally {

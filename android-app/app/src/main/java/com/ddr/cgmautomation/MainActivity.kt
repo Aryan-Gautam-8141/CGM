@@ -19,6 +19,8 @@ import android.text.Editable
 import android.text.TextWatcher
 import android.view.LayoutInflater
 import android.view.View
+import android.view.inputmethod.InputMethodManager
+import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
 import android.webkit.JsResult
 import android.webkit.SslErrorHandler
@@ -146,9 +148,15 @@ class MainActivity : AppCompatActivity() {
         binding.webView.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
+            @Suppress("DEPRECATION")
+            databaseEnabled = true
+            loadsImagesAutomatically = true
+            allowContentAccess = true
+            allowFileAccess = false
             javaScriptCanOpenWindowsAutomatically = true
+            setSupportMultipleWindows(false)
             useWideViewPort = true
-            loadWithOverviewMode = true
+            loadWithOverviewMode = false
             setSupportZoom(true)
             builtInZoomControls = true
             displayZoomControls = false
@@ -160,7 +168,13 @@ class MainActivity : AppCompatActivity() {
 
         binding.webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                return false
+                val uri = request?.url ?: return false
+                val scheme = uri.scheme?.lowercase().orEmpty()
+                if (scheme == "http" || scheme == "https") {
+                    return false
+                }
+                runCatching { startActivity(Intent(Intent.ACTION_VIEW, uri)) }
+                return true
             }
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
@@ -173,9 +187,10 @@ class MainActivity : AppCompatActivity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 binding.browserProgressBar.visibility = View.GONE
+                val lowerUrl = url?.lowercase().orEmpty()
+                if (!lowerUrl.startsWith("http")) return
                 CookieManager.getInstance().flush()
 
-                val lowerUrl = url?.lowercase().orEmpty()
                 if (lowerUrl.contains("/devicemaster/") || lowerUrl.contains("/vehiclemaster/")) {
                     val dates = GpsBullParser.computeInstallAndWarrantyDates()
                     binding.webView.evaluateJavascript(PortalScripts.installManualAutoDefaultsHookJs(dates), null)
@@ -209,7 +224,7 @@ class MainActivity : AppCompatActivity() {
                 if (request?.isForMainFrame == true) {
                     binding.browserProgressBar.visibility = View.GONE
                     val desc = error?.description?.toString().orEmpty().ifEmpty { "Network error" }
-                    updateBrowserStatus("Browser load error: $desc — tap Reload.")
+                    updateBrowserStatus("Browser load error (${error?.errorCode}): $desc — tap Reload.")
                 }
             }
 
@@ -232,7 +247,7 @@ class MainActivity : AppCompatActivity() {
             ) {
                 handler?.cancel()
                 binding.browserProgressBar.visibility = View.GONE
-                updateBrowserStatus("SSL certificate verification failed — check phone date/time or network.")
+                updateBrowserStatus("SSL error (${error?.primaryError}): certificate check failed.")
             }
         }
 
@@ -244,6 +259,16 @@ class MainActivity : AppCompatActivity() {
                 } else if (newProgress >= 100) {
                     binding.browserProgressBar.visibility = View.GONE
                 }
+            }
+
+            override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+                if (consoleMessage?.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
+                    val m = consoleMessage.message().orEmpty()
+                    if (m.isNotBlank() && !isPortalLoggedIn) {
+                        updateBrowserStatus("Page script note: ${m.take(80)}")
+                    }
+                }
+                return super.onConsoleMessage(consoleMessage)
             }
 
             override fun onJsAlert(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
@@ -268,7 +293,11 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        binding.webView.loadUrl(PortalScripts.BASE_URL)
+        binding.webView.post {
+            if (binding.webView.url.isNullOrBlank()) {
+                binding.webView.loadUrl(PortalScripts.BASE_URL)
+            }
+        }
     }
 
     private fun setupUi() {
@@ -378,6 +407,8 @@ class MainActivity : AppCompatActivity() {
             showTab(item.itemId)
             true
         }
+
+        showTab(R.id.nav_automation)
     }
 
     private fun setupBackNavigation() {
@@ -396,14 +427,28 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showTab(itemId: Int) {
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        currentFocus?.let { imm?.hideSoftInputFromWindow(it.windowToken, 0) }
+
         binding.tabAutomation.visibility = if (itemId == R.id.nav_automation) View.VISIBLE else View.GONE
-        binding.tabBrowser.visibility = if (itemId == R.id.nav_browser) View.VISIBLE else View.GONE
         binding.tabSettings.visibility = if (itemId == R.id.nav_settings) View.VISIBLE else View.GONE
-        if (itemId == R.id.nav_browser) {
-            binding.webView.onResume()
-            binding.webView.requestFocus()
-        } else if (itemId == R.id.nav_settings) {
-            refreshAuditLogs()
+        binding.tabBrowser.visibility = if (itemId == R.id.nav_browser) View.VISIBLE else View.INVISIBLE
+
+        when (itemId) {
+            R.id.nav_automation -> binding.tabAutomation.bringToFront()
+            R.id.nav_browser -> {
+                binding.tabBrowser.bringToFront()
+                binding.webView.onResume()
+                binding.webView.resumeTimers()
+                binding.webView.requestFocus()
+                if (binding.webView.url.isNullOrBlank()) {
+                    binding.webView.loadUrl(PortalScripts.BASE_URL)
+                }
+            }
+            R.id.nav_settings -> {
+                binding.tabSettings.bringToFront()
+                refreshAuditLogs()
+            }
         }
     }
 
@@ -926,8 +971,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun getAppVersionName(): String {
         return runCatching {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.0.0"
-        }.getOrDefault("2.0.0")
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.1.0"
+        }.getOrDefault("2.1.0")
     }
 
     private fun checkForUpdatesFromUi() {

@@ -68,6 +68,7 @@
             android:id="@+id/tabAutomation"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
+            android:background="@color/cgm_surface"
             android:fillViewport="true">
 
             <LinearLayout
@@ -323,8 +324,9 @@
             android:id="@+id/tabBrowser"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
+            android:background="#FFFFFF"
             android:orientation="vertical"
-            android:visibility="gone">
+            android:visibility="invisible">
 
             <LinearLayout
                 android:layout_width="match_parent"
@@ -431,6 +433,7 @@
             android:id="@+id/tabSettings"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
+            android:background="@color/cgm_surface"
             android:fillViewport="true"
             android:visibility="gone">
 
