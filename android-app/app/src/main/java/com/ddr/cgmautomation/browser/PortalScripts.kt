@@ -60,8 +60,10 @@ object PortalScripts {
     fun checkPageStateJs(): String = """
         (function() {
             var url = (window.location.href || '').toLowerCase();
+            var $ = window.jQuery;
             var hasLogin = !!document.querySelector('input[type="password"], #CaptchaInputText, img[src*="Captcha"]');
-            var hasAddBtn = !!document.querySelector('a.k-grid-add');
+            var grid = $ ? ($('#devicemasters_grid').data('kendoGrid') || $('#bus').data('kendoGrid') || $('.k-grid[data-role="grid"]').first().data('kendoGrid')) : null;
+            var hasAddBtn = !!grid && !!document.querySelector('a.k-grid-add');
             var hasModal = !!document.querySelector('.k-edit-form-container');
             var hasLoggedInMenu = !!document.querySelector('a[href*="DeviceMaster"], a[href*="VehicleMaster"], a[href*="Logout"], a[href*="LogOff"]');
             return JSON.stringify({
@@ -77,6 +79,8 @@ object PortalScripts {
     fun clickAddNewButtonJs(skipManualHook: Boolean = true): String = """
         (function() {
             window.__cgmSkipManualHook = $skipManualHook;
+            window.__cgmComboReadStarted = false;
+            window.__cgmComboReadDone = false;
             var $ = window.jQuery;
             var grid = $ ? ($('#devicemasters_grid').data('kendoGrid') || $('#bus').data('kendoGrid') || $('.k-grid[data-role="grid"]').first().data('kendoGrid')) : null;
             var existingModal = document.querySelector('.k-edit-form-container');
@@ -89,13 +93,10 @@ object PortalScripts {
                 }
                 return JSON.stringify({ ok: false, pendingClose: true });
             }
-            if (grid) {
-                grid.addRow();
-                return JSON.stringify({ ok: true });
+            if (!grid) {
+                return JSON.stringify({ ok: false, retry: true });
             }
-            var btn = document.querySelector('a.k-grid-add');
-            if (!btn) return JSON.stringify({ ok: false, error: 'Add button not found' });
-            btn.click();
+            grid.addRow();
             return JSON.stringify({ ok: true });
         })();
     """.trimIndent()
@@ -152,9 +153,26 @@ object PortalScripts {
                     $SUBMIT_TRACKER_JS
                     var cfg = $payload;
                     var $ = window.jQuery;
-                    if (!$ || !$('#Device_Id').length || !$('#ModelId').data('kendoDropDownList') ||
-                        !$('#Type').data('kendoDropDownList') || !$('#ServiceProviderId').data('kendoDropDownList') ||
-                        !$('#ServiceProviderId1').data('kendoDropDownList')) {
+                    var modal = $ ? $('.k-edit-form-container') : null;
+                    var m = $ ? $('#ModelId').data('kendoDropDownList') : null;
+                    var t = $ ? $('#Type').data('kendoDropDownList') : null;
+                    var sp1 = $ ? $('#ServiceProviderId').data('kendoDropDownList') : null;
+                    var sp2 = $ ? $('#ServiceProviderId1').data('kendoDropDownList') : null;
+                    if (!$ || document.querySelectorAll('.k-edit-form-container').length !== 1 ||
+                        !modal.is(':visible') || !$('#Device_Id').is(':visible') ||
+                        !$('#Iccid').length || !$('#IPAddress').length ||
+                        !$('#DeviceSIMNumber').length || !$('#DeviceSIMNumber1').length ||
+                        !m || !t || !sp1 || !sp2) {
+                        return JSON.stringify({ ok: false, retry: true });
+                    }
+                    if (m.dataSource.data().length === 0 || t.dataSource.data().length === 0 ||
+                        sp1.dataSource.data().length === 0 || sp2.dataSource.data().length === 0) {
+                        [m, t, sp1, sp2].forEach(function(dd) {
+                            if (dd && dd.dataSource && dd.dataSource.data().length === 0 && !dd.__cgmReadTried) {
+                                dd.__cgmReadTried = true;
+                                dd.dataSource.read();
+                            }
+                        });
                         return JSON.stringify({ ok: false, retry: true });
                     }
                     function setText(sel, val) {
@@ -186,7 +204,7 @@ object PortalScripts {
                     setDrop('#ServiceProviderId1', cfg.esim2ProviderValue);
 
                     var grid = $('#devicemasters_grid').data('kendoGrid') || $('.k-grid[data-role="grid"]').first().data('kendoGrid');
-                    attachSubmitTracker(grid);
+                    attachSubmitTracker(grid, true);
                     var model = (grid && grid.editable && grid.editable.options) ? grid.editable.options.model : null;
                     if (model && typeof model.set === 'function') {
                         model.set('Device_Id', cfg.imei);
@@ -286,14 +304,45 @@ object PortalScripts {
         return """
             (function() {
                 try {
-                    window.__cgmComboReadStarted = false;
-                    window.__cgmComboReadDone = false;
+                    $SUBMIT_TRACKER_JS
                     var cfg = $payload;
                     var $ = window.jQuery;
                     var combo = $ ? $('#DeviceSrNo').data('kendoComboBox') : null;
-                    if (!combo || !$('#BusTypeID').data('kendoDropDownList') || !$('#DepotId').data('kendoDropDownList')) {
+                    var busType = $ ? $('#BusTypeID').data('kendoDropDownList') : null;
+                    var maker = $ ? $('#MakerId').data('kendoDropDownList') : null;
+                    var fuel = $ ? $('#Fule_type_id').data('kendoDropDownList') : null;
+                    var svc = $ ? $('#ServiceTypeId').data('kendoDropDownList') : null;
+                    var depot = $ ? $('#DepotId').data('kendoDropDownList') : null;
+                    if (!$ || document.querySelectorAll('.k-edit-form-container').length !== 1 ||
+                        !$('#VehicleRegNo').is(':visible') || !combo || !busType || !maker || !fuel || !svc || !depot ||
+                        !$('#InstallDate').data('kendoDatePicker') || !$('#WarrantyEndDate').data('kendoDatePicker')) {
                         return JSON.stringify({ ok: false, retry: true });
                     }
+                    if (combo.dataSource.data().length === 0 && !window.__cgmComboReadStarted) {
+                        window.__cgmComboReadStarted = true;
+                        window.__cgmComboReadDone = false;
+                        combo.dataSource.one('requestEnd', function() {
+                            window.__cgmComboReadDone = true;
+                        });
+                        combo.dataSource.read();
+                        return JSON.stringify({ ok: false, retry: true });
+                    }
+                    if ((combo.dataSource.data().length === 0 && window.__cgmComboReadDone !== true) ||
+                        depot.dataSource.data().length === 0) {
+                        return JSON.stringify({ ok: false, retry: true });
+                    }
+                    if (busType.dataSource.data().length === 0 || maker.dataSource.data().length === 0 ||
+                        fuel.dataSource.data().length === 0 || svc.dataSource.data().length === 0) {
+                        [busType, maker, fuel, svc].forEach(function(dd) {
+                            if (dd && dd.dataSource && dd.dataSource.data().length === 0 && !dd.__cgmReadTried) {
+                                dd.__cgmReadTried = true;
+                                dd.dataSource.read();
+                            }
+                        });
+                        return JSON.stringify({ ok: false, retry: true });
+                    }
+                    window.__cgmComboReadStarted = false;
+                    window.__cgmComboReadDone = false;
                     var textField = combo.options.dataTextField || 'Text';
                     var valueField = combo.options.dataValueField || 'Value';
                     var items = combo.dataSource.data();
@@ -504,10 +553,23 @@ object PortalScripts {
                     } catch (e) {}
                 }
 
-                var observer = new MutationObserver(function() {
-                    setTimeout(tryPrefillStaticModal, 60);
-                });
-                observer.observe(document.body, { childList: true, subtree: true });
+                function scheduleManualPrefillRetries(attemptsLeft) {
+                    if (window.__cgmSkipManualHook || attemptsLeft <= 0) return;
+                    tryPrefillStaticModal();
+                    var modal = document.querySelector('.k-edit-form-container');
+                    if (modal && modal.dataset.cgmPrefilled === '1') return;
+                    setTimeout(function() {
+                        scheduleManualPrefillRetries(attemptsLeft - 1);
+                    }, 180);
+                }
+
+                document.addEventListener('click', function(ev) {
+                    if (window.__cgmSkipManualHook) return;
+                    var t = ev.target;
+                    if (t && typeof t.closest === 'function' && t.closest('a.k-grid-add')) {
+                        setTimeout(function() { scheduleManualPrefillRetries(10); }, 120);
+                    }
+                }, true);
                 tryPrefillStaticModal();
             })();
         """.trimIndent()
@@ -529,14 +591,45 @@ object PortalScripts {
         return """
             (function() {
                 try {
-                    window.__cgmComboReadStarted = false;
-                    window.__cgmComboReadDone = false;
+                    $SUBMIT_TRACKER_JS
                     var cfg = $payload;
                     var $ = window.jQuery;
                     var combo = $ ? $('#DeviceSrNo').data('kendoComboBox') : null;
-                    if (!combo || !$('#BusTypeID').data('kendoDropDownList') || !$('#ServiceTypeId').data('kendoDropDownList')) {
+                    var busType = $ ? $('#BusTypeID').data('kendoDropDownList') : null;
+                    var maker = $ ? $('#MakerId').data('kendoDropDownList') : null;
+                    var fuel = $ ? $('#Fule_type_id').data('kendoDropDownList') : null;
+                    var svc = $ ? $('#ServiceTypeId').data('kendoDropDownList') : null;
+                    var depot = $ ? $('#DepotId').data('kendoDropDownList') : null;
+                    if (!$ || document.querySelectorAll('.k-edit-form-container').length !== 1 ||
+                        !$('#VehicleRegNo').is(':visible') || !combo || !busType || !maker || !fuel || !svc || !depot ||
+                        !$('#InstallDate').data('kendoDatePicker') || !$('#WarrantyEndDate').data('kendoDatePicker')) {
                         return JSON.stringify({ ok: false, retry: true });
                     }
+                    if (combo.dataSource.data().length === 0 && !window.__cgmComboReadStarted) {
+                        window.__cgmComboReadStarted = true;
+                        window.__cgmComboReadDone = false;
+                        combo.dataSource.one('requestEnd', function() {
+                            window.__cgmComboReadDone = true;
+                        });
+                        combo.dataSource.read();
+                        return JSON.stringify({ ok: false, retry: true });
+                    }
+                    if ((combo.dataSource.data().length === 0 && window.__cgmComboReadDone !== true) ||
+                        depot.dataSource.data().length === 0) {
+                        return JSON.stringify({ ok: false, retry: true });
+                    }
+                    if (busType.dataSource.data().length === 0 || maker.dataSource.data().length === 0 ||
+                        fuel.dataSource.data().length === 0 || svc.dataSource.data().length === 0) {
+                        [busType, maker, fuel, svc].forEach(function(dd) {
+                            if (dd && dd.dataSource && dd.dataSource.data().length === 0 && !dd.__cgmReadTried) {
+                                dd.__cgmReadTried = true;
+                                dd.dataSource.read();
+                            }
+                        });
+                        return JSON.stringify({ ok: false, retry: true });
+                    }
+                    window.__cgmComboReadStarted = false;
+                    window.__cgmComboReadDone = false;
                     var textField = combo.options.dataTextField || 'Text';
                     var valueField = combo.options.dataValueField || 'Value';
                     var items = combo.dataSource.data();

@@ -54,50 +54,57 @@ async function launchBrowser() {
 }
 
 async function ensureLoggedInAndAt(page, targetUrl, targetFragment) {
-  const isAddButtonVisible = async () => {
-    try {
-      return await page.locator("a.k-grid-add").first().isVisible();
-    } catch {
-      return false;
-    }
-  };
+  const isGridReady = () =>
+    page
+      .evaluate((frag) => {
+        const url = (window.location.href || "").toLowerCase();
+        const $ = window.jQuery;
+        const grid = $
+          ? $("#devicemasters_grid").data("kendoGrid") ||
+            $("#bus").data("kendoGrid") ||
+            $(".k-grid[data-role='grid']").first().data("kendoGrid")
+          : null;
+        return {
+          atTarget: url.includes(frag),
+          hasGrid: !!grid && !!document.querySelector("a.k-grid-add"),
+          hasLoggedInMenu: !!document.querySelector(
+            'a[href*="DeviceMaster"], a[href*="VehicleMaster"], a[href*="Logout"], a[href*="LogOff"]'
+          ),
+        };
+      }, targetFragment)
+      .catch(() => ({ atTarget: false, hasGrid: false, hasLoggedInMenu: false }));
 
-  if (page.url().toLowerCase().includes(targetFragment) && (await isAddButtonVisible())) {
+  const firstCheck = await isGridReady();
+  if (firstCheck.atTarget && firstCheck.hasGrid) {
     return;
   }
 
   await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
-
-  if (page.url().toLowerCase().includes(targetFragment) && (await isAddButtonVisible())) {
+  const afterGoto = await isGridReady();
+  if (afterGoto.atTarget && afterGoto.hasGrid) {
     return;
   }
 
-  console.log("\n==========================================================");
-  console.log("LOGIN / CAPTCHA REQUIRED");
-  console.log("Please enter your credentials + CAPTCHA in the Chrome window");
-  console.log("and click Login. Waiting automatically until logged in...");
-  console.log("==========================================================\n");
+  if (!afterGoto.atTarget) {
+    console.log("\n==========================================================");
+    console.log("LOGIN / CAPTCHA REQUIRED");
+    console.log("Please enter your credentials + CAPTCHA in the Chrome window");
+    console.log("and click Login. Waiting automatically until logged in...");
+    console.log("==========================================================\n");
+  }
 
+  let navigatedAfterLogin = afterGoto.atTarget;
   while (true) {
-    await page.waitForTimeout(300);
-    const currentUrl = page.url().toLowerCase();
-
-    if (currentUrl.includes(targetFragment) && (await isAddButtonVisible())) {
+    const snap = await isGridReady();
+    if (snap.atTarget && snap.hasGrid) {
       break;
     }
-
-    const isLoggedInMenuVisible = await page
-      .locator('a[href*="DeviceMaster"], a[href*="VehicleMaster"], a[href*="Logout"], a[href*="LogOff"]')
-      .first()
-      .isVisible()
-      .catch(() => false);
-
-    if (isLoggedInMenuVisible && !currentUrl.includes(targetFragment)) {
+    if (snap.hasLoggedInMenu && !snap.atTarget && !navigatedAfterLogin) {
+      navigatedAfterLogin = true;
       await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
-      if (await isAddButtonVisible()) {
-        break;
-      }
+      continue;
     }
+    await page.waitForTimeout(180);
   }
 
   console.log(`Login verified! Ready at ${targetUrl}`);
@@ -108,19 +115,33 @@ async function fillAndVerifyDeviceModal(page, device) {
     await page.goto(DEVICE_MASTER_URL, { waitUntil: "domcontentloaded", timeout: 60000 });
   }
 
-  const addButton = page.locator("a.k-grid-add").first();
-  await addButton.waitFor({ state: "visible", timeout: 15000 });
-  await page.evaluate(() => document.querySelector("a.k-grid-add")?.click());
-
-  await page.locator(".k-window-title", { hasText: "Add device" }).waitFor({ state: "visible", timeout: 15000 });
   await page.waitForFunction(
-    () =>
-      !!window.jQuery &&
-      window.jQuery("#Device_Id").is(":visible") &&
-      !!window.jQuery("#ModelId").data("kendoDropDownList") &&
-      !!window.jQuery("#ServiceProviderId").data("kendoDropDownList") &&
-      !!window.jQuery("#ServiceProviderId1").data("kendoDropDownList"),
-    { timeout: 15000 }
+    () => {
+      const $ = window.jQuery;
+      const grid = $
+        ? $("#devicemasters_grid").data("kendoGrid") || $(".k-grid[data-role='grid']").first().data("kendoGrid")
+        : null;
+      if (!grid) return false;
+      if (!document.querySelector(".k-edit-form-container")) {
+        grid.addRow();
+        return false;
+      }
+      const m = $("#ModelId").data("kendoDropDownList");
+      const t = $("#Type").data("kendoDropDownList");
+      const sp1 = $("#ServiceProviderId").data("kendoDropDownList");
+      const sp2 = $("#ServiceProviderId1").data("kendoDropDownList");
+      return (
+        $("#Device_Id").is(":visible") &&
+        !!m &&
+        m.dataSource.data().length > 0 &&
+        !!t &&
+        !!sp1 &&
+        sp1.dataSource.data().length > 0 &&
+        !!sp2 &&
+        sp2.dataSource.data().length > 0
+      );
+    },
+    { timeout: 20000, polling: 60 }
   );
 
   // Fill and verify all Device Master fields in one single in-page pass for speed.
@@ -203,19 +224,26 @@ async function openVehicleModalAndPrefill(page, imei, cfg) {
     await page.goto(VEHICLE_MASTER_URL, { waitUntil: "domcontentloaded", timeout: 60000 });
   }
 
-  const addButton = page.locator("a.k-grid-add").first();
-  await addButton.waitFor({ state: "visible", timeout: 15000 });
-  await page.evaluate(() => document.querySelector("a.k-grid-add")?.click());
-
-  await page.locator(".k-window-title", { hasText: "Add Vehicle" }).waitFor({ state: "visible", timeout: 15000 });
   await page.waitForFunction(
-    () =>
-      !!window.jQuery &&
-      window.jQuery("#VehicleRegNo").is(":visible") &&
-      !!window.jQuery("#DeviceSrNo").data("kendoComboBox") &&
-      !!window.jQuery("#DepotId").data("kendoDropDownList") &&
-      window.jQuery("#DepotId").data("kendoDropDownList").dataSource.data().length > 0,
-    { timeout: 15000 }
+    () => {
+      const $ = window.jQuery;
+      const grid = $
+        ? $("#bus").data("kendoGrid") || $(".k-grid[data-role='grid']").first().data("kendoGrid")
+        : null;
+      if (!grid) return false;
+      if (!document.querySelector(".k-edit-form-container")) {
+        grid.addRow();
+        return false;
+      }
+      const depot = $("#DepotId").data("kendoDropDownList");
+      return (
+        $("#VehicleRegNo").is(":visible") &&
+        !!$("#DeviceSrNo").data("kendoComboBox") &&
+        !!depot &&
+        depot.dataSource.data().length > 0
+      );
+    },
+    { timeout: 20000, polling: 60 }
   );
 
   // Check Device Id (#DeviceSrNo) FIRST; if unassigned, immediately prefill Device Id + all fixed/date defaults.
@@ -236,11 +264,10 @@ async function openVehicleModalAndPrefill(page, imei, cfg) {
       return null;
     };
 
-    let devMatch = findDevice();
-    if (!devMatch) {
+    if (combo.dataSource.data().length === 0) {
       await combo.dataSource.read();
-      devMatch = findDevice();
     }
+    const devMatch = findDevice();
     if (!devMatch) {
       return { notFound: true, availableCount: combo.dataSource.data().length };
     }
@@ -347,7 +374,7 @@ async function finishAndVerifyVehicleModal(page, vehicle, devVal) {
     $("#DepotId").trigger("change");
     const districtText = $("#DepotId").closest(".k-dropdown").find(".k-input").text().trim();
 
-    $("#InstallDate, #WarrantyEndDate").removeAttr("data-val-date");
+    $(".k-edit-form-container [data-val-date]").removeAttr("data-val-date");
     const svc = $("#ServiceTypeId").data("kendoDropDownList");
     if (svc) {
       svc.value(String(cfg.serviceTypeValue));
@@ -356,12 +383,13 @@ async function finishAndVerifyVehicleModal(page, vehicle, devVal) {
     }
 
     const combo = $("#DeviceSrNo").data("kendoComboBox");
-    const grid = $(".k-grid[data-role='grid']").first().data("kendoGrid");
+    const grid = $("#bus").data("kendoGrid") || $(".k-grid[data-role='grid']").first().data("kendoGrid");
     const model = grid && grid.editable && grid.editable.options ? grid.editable.options.model : null;
     if (model && typeof model.set === "function") {
       model.set("VehicleRegNo", cfg.vehicleReg);
       model.set("DepotId", Number(matchedDepot.val));
       model.set("ServiceTypeId", Number(cfg.serviceTypeValue));
+      model.dirty = true;
     }
     const isValid = grid && grid.editable && grid.editable.validatable ? grid.editable.validatable.validate() : true;
     const errors = [];
