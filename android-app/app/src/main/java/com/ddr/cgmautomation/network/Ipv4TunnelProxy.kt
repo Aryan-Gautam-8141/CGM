@@ -11,8 +11,14 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URI
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Local loopback HTTP/CONNECT proxy that forces IPv4 resolution first for upstream hosts,
@@ -27,14 +33,36 @@ object Ipv4TunnelProxy {
     private var boundPort: Int = -1
 
     private val lock = Any()
-    private val acceptExecutor: ExecutorService = Executors.newSingleThreadExecutor()
-    private val relayExecutor: ExecutorService = Executors.newCachedThreadPool()
+    private val activeSockets = ConcurrentHashMap.newKeySet<Socket>()
+    private val threadSeq = AtomicInteger(1)
+
+    private fun daemonFactory(prefix: String): ThreadFactory = ThreadFactory { r ->
+        Thread(r, "$prefix-${threadSeq.getAndIncrement()}").apply {
+            isDaemon = true
+        }
+    }
+
+    private var acceptExecutor: ExecutorService = Executors.newSingleThreadExecutor(daemonFactory("cgm-proxy-accept"))
+
+    private val relayExecutor = ThreadPoolExecutor(
+        2,
+        48,
+        30L,
+        TimeUnit.SECONDS,
+        SynchronousQueue(),
+        daemonFactory("cgm-proxy-relay")
+    ).apply {
+        allowCoreThreadTimeOut(true)
+    }
 
     fun ensureStarted(): Int {
         synchronized(lock) {
             val existing = serverSocket
             if (existing != null && !existing.isClosed && boundPort > 0) {
                 return boundPort
+            }
+            if (acceptExecutor.isShutdown) {
+                acceptExecutor = Executors.newSingleThreadExecutor(daemonFactory("cgm-proxy-accept"))
             }
             val ss = ServerSocket(0, 32, InetAddress.getLoopbackAddress())
             serverSocket = ss
@@ -51,6 +79,10 @@ object Ipv4TunnelProxy {
             runCatching { serverSocket?.close() }
             serverSocket = null
             boundPort = -1
+            for (s in activeSockets) {
+                runCatching { s.close() }
+            }
+            activeSockets.clear()
         }
     }
 
@@ -73,7 +105,14 @@ object Ipv4TunnelProxy {
     private fun acceptLoop(ss: ServerSocket) {
         while (!ss.isClosed) {
             val client = runCatching { ss.accept() }.getOrNull() ?: break
-            relayExecutor.execute { handleClient(client) }
+            activeSockets.add(client)
+            val accepted = runCatching {
+                relayExecutor.execute { handleClient(client) }
+            }
+            if (accepted.isFailure) {
+                activeSockets.remove(client)
+                runCatching { client.close() }
+            }
         }
     }
 
@@ -92,18 +131,21 @@ object Ipv4TunnelProxy {
             if (connectTarget != null) {
                 val (host, port) = connectTarget
                 val addr = resolvePreferIpv4(host)
+                if (addr.isLoopbackAddress && port == boundPort) {
+                    return
+                }
                 val up = Socket()
-                up.connect(InetSocketAddress(addr, port), 10_000)
                 upstream = up
-                client.soTimeout = 0
-                up.soTimeout = 0
+                activeSockets.add(up)
+                up.connect(InetSocketAddress(addr, port), 10_000)
+                client.soTimeout = 120_000
+                up.soTimeout = 120_000
 
                 clientOut.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
                 clientOut.flush()
 
-                pumpBidirectional(clientIn, clientOut, up.getInputStream(), up.getOutputStream())
+                pumpBidirectional(client, clientIn, clientOut, up, up.getInputStream(), up.getOutputStream())
             } else {
-                // Plain HTTP fallback if a non-CONNECT request arrives through proxy
                 val parts = requestLine.split(Regex("\\s+"))
                 if (parts.size < 3) return
                 val method = parts[0]
@@ -113,11 +155,15 @@ object Ipv4TunnelProxy {
                 val path = (uri.rawPath ?: "/").ifEmpty { "/" } + (uri.rawQuery?.let { "?$it" } ?: "")
 
                 val addr = resolvePreferIpv4(host)
+                if (addr.isLoopbackAddress && port == boundPort) {
+                    return
+                }
                 val up = Socket()
-                up.connect(InetSocketAddress(addr, port), 10_000)
                 upstream = up
-                client.soTimeout = 0
-                up.soTimeout = 0
+                activeSockets.add(up)
+                up.connect(InetSocketAddress(addr, port), 10_000)
+                client.soTimeout = 120_000
+                up.soTimeout = 120_000
 
                 val upOut = BufferedOutputStream(up.getOutputStream())
                 val rewritten = buildString {
@@ -133,12 +179,15 @@ object Ipv4TunnelProxy {
                 upOut.write(rewritten.toByteArray(Charsets.ISO_8859_1))
                 upOut.flush()
 
-                pumpBidirectional(clientIn, clientOut, up.getInputStream(), upOut)
+                pumpBidirectional(client, clientIn, clientOut, up, up.getInputStream(), upOut)
             }
         } catch (_: Throwable) {
-            runCatching { client.close() }
         } finally {
-            runCatching { upstream?.close() }
+            upstream?.let {
+                activeSockets.remove(it)
+                runCatching { it.close() }
+            }
+            activeSockets.remove(client)
             runCatching { client.close() }
         }
     }
@@ -162,14 +211,39 @@ object Ipv4TunnelProxy {
     }
 
     private fun pumpBidirectional(
+        client: Socket,
         clientIn: InputStream,
         clientOut: OutputStream,
+        up: Socket,
         upIn: InputStream,
         upOut: OutputStream
     ) {
-        val t1 = relayExecutor.submit { pipe(clientIn, upOut) }
-        pipe(upIn, clientOut)
-        runCatching { t1.get() }
+        val reverseFuture = runCatching {
+            relayExecutor.submit {
+                try {
+                    pipe(clientIn, upOut)
+                    runCatching { if (!up.isClosed) up.shutdownOutput() }
+                } catch (_: Throwable) {
+                    runCatching { up.close() }
+                    runCatching { client.close() }
+                }
+            }
+        }.getOrNull()
+
+        if (reverseFuture == null) {
+            return
+        }
+
+        try {
+            pipe(upIn, clientOut)
+            runCatching { if (!client.isClosed) client.shutdownOutput() }
+        } finally {
+            // Wait briefly for half-closed reverse stream to drain, then close sockets so threads never leak.
+            runCatching { reverseFuture.get(1500L, TimeUnit.MILLISECONDS) }
+            runCatching { up.close() }
+            runCatching { client.close() }
+            reverseFuture.cancel(true)
+        }
     }
 
     private fun pipe(src: InputStream, dst: OutputStream) {

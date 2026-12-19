@@ -419,13 +419,19 @@
                 android:progressDrawable="@android:drawable/progress_horizontal"
                 android:visibility="gone" />
 
-            <WebView
-                android:id="@+id/webView"
+            <FrameLayout
+                android:id="@+id/webViewContainer"
                 android:layout_width="match_parent"
                 android:layout_height="0dp"
-                android:layout_weight="1"
-                android:focusable="true"
-                android:focusableInTouchMode="true" />
+                android:layout_weight="1">
+
+                <WebView
+                    android:id="@+id/webView"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:focusable="true"
+                    android:focusableInTouchMode="true" />
+            </FrameLayout>
         </LinearLayout>
 
         <!-- TAB 3: UPDATES & AUDIT LOG -->

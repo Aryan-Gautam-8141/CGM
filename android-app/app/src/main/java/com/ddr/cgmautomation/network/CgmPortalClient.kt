@@ -6,7 +6,8 @@ import com.ddr.cgmautomation.model.DeviceEntry
 import com.ddr.cgmautomation.model.VehicleEntry
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
@@ -86,13 +87,16 @@ object CgmPortalClient {
         cachedDepotMap = emptyMap()
     }
 
+    private fun safeGetCookie(url: String): String =
+        runCatching { CookieManager.getInstance().getCookie(url).orEmpty() }.getOrDefault("")
+
     fun testPortalReachability(userAgent: String): String {
         return runCatching {
             val addr = Ipv4TunnelProxy.resolvePreferIpv4("vtmscgm.gujarat.gov.in").hostAddress
             val res = httpRequest(
                 urlStr = BASE_URL,
                 method = "GET",
-                cookie = CookieManager.getInstance().getCookie(BASE_URL).orEmpty(),
+                cookie = safeGetCookie(BASE_URL),
                 userAgent = userAgent,
                 referer = BASE_URL,
                 body = null,
@@ -105,7 +109,7 @@ object CgmPortalClient {
     }
 
     fun fetchUnassignedDevices(userAgent: String): UnassignedDevicesResult {
-        val cookie = CookieManager.getInstance().getCookie(BASE_URL).orEmpty()
+        val cookie = safeGetCookie(BASE_URL)
         if (cookie.isBlank()) {
             return UnassignedDevicesResult(ok = false, sessionExpired = true, error = "Not logged in")
         }
@@ -147,7 +151,7 @@ object CgmPortalClient {
         if (existing.size >= 40) {
             return DepotMapResult(ok = true, depotMap = existing)
         }
-        val cookie = CookieManager.getInstance().getCookie(BASE_URL).orEmpty()
+        val cookie = safeGetCookie(BASE_URL)
         if (cookie.isBlank()) {
             return DepotMapResult(ok = false, sessionExpired = true, error = "Not logged in")
         }
@@ -197,7 +201,7 @@ object CgmPortalClient {
     }
 
     fun submitDevice(device: DeviceEntry, userAgent: String): PortalSubmitResult {
-        val cookie = CookieManager.getInstance().getCookie(BASE_URL).orEmpty()
+        val cookie = safeGetCookie(BASE_URL)
         if (cookie.isBlank()) {
             return PortalSubmitResult(PortalSubmitResult.Status.SESSION_EXPIRED, message = "Not logged in")
         }
@@ -270,7 +274,7 @@ object CgmPortalClient {
         depotId: String,
         userAgent: String
     ): PortalSubmitResult {
-        val cookie = CookieManager.getInstance().getCookie(BASE_URL).orEmpty()
+        val cookie = safeGetCookie(BASE_URL)
         if (cookie.isBlank()) {
             return PortalSubmitResult(PortalSubmitResult.Status.SESSION_EXPIRED, message = "Not logged in")
         }
@@ -520,15 +524,25 @@ object CgmPortalClient {
 
             override fun createSocket(host: String, port: Int): Socket {
                 val raw = Socket()
-                raw.connect(InetSocketAddress(Ipv4TunnelProxy.resolvePreferIpv4(host), port), 8000)
-                return delegate.createSocket(raw, host, port, true)
+                return try {
+                    raw.connect(InetSocketAddress(Ipv4TunnelProxy.resolvePreferIpv4(host), port), 8000)
+                    delegate.createSocket(raw, host, port, true)
+                } catch (t: Throwable) {
+                    runCatching { raw.close() }
+                    throw t
+                }
             }
 
             override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket {
                 val raw = Socket()
-                raw.bind(InetSocketAddress(localHost, localPort))
-                raw.connect(InetSocketAddress(Ipv4TunnelProxy.resolvePreferIpv4(host), port), 8000)
-                return delegate.createSocket(raw, host, port, true)
+                return try {
+                    raw.bind(InetSocketAddress(localHost, localPort))
+                    raw.connect(InetSocketAddress(Ipv4TunnelProxy.resolvePreferIpv4(host), port), 8000)
+                    delegate.createSocket(raw, host, port, true)
+                } catch (t: Throwable) {
+                    runCatching { raw.close() }
+                    throw t
+                }
             }
 
             override fun createSocket(host: InetAddress, port: Int): Socket = delegate.createSocket(host, port)
@@ -578,11 +592,13 @@ object CgmPortalClient {
                 }
             }
             val code = conn.responseCode
-            val cm = CookieManager.getInstance()
-            conn.headerFields["Set-Cookie"]?.forEach { sc ->
-                cm.setCookie(BASE_URL, sc)
+            runCatching {
+                val cm = CookieManager.getInstance()
+                conn.headerFields["Set-Cookie"]?.forEach { sc ->
+                    cm.setCookie(BASE_URL, sc)
+                }
+                cm.flush()
             }
-            cm.flush()
 
             if (code in 300..399 || code == 401 || code == 403) {
                 return HttpRes(code, "", sessionExpired = true)
@@ -590,7 +606,7 @@ object CgmPortalClient {
 
             val stream = if (code >= 400) conn.errorStream else conn.inputStream
             val text = if (stream != null) {
-                BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
+                readStreamBounded(stream, maxBytes = 2 * 1024 * 1024)
             } else {
                 ""
             }
@@ -602,5 +618,20 @@ object CgmPortalClient {
         } finally {
             conn.disconnect()
         }
+    }
+
+    private fun readStreamBounded(stream: InputStream, maxBytes: Int): String {
+        val baos = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        stream.use { s ->
+            while (total < maxBytes) {
+                val n = s.read(buf, 0, minOf(buf.size, maxBytes - total))
+                if (n <= 0) break
+                baos.write(buf, 0, n)
+                total += n
+            }
+        }
+        return baos.toString(Charsets.UTF_8.name())
     }
 }

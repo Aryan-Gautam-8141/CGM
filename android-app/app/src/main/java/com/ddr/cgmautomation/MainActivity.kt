@@ -19,11 +19,13 @@ import android.text.Editable
 import android.text.TextWatcher
 import android.view.LayoutInflater
 import android.view.View
+import android.view.ViewGroup
 import android.view.inputmethod.InputMethodManager
 import android.webkit.ClientCertRequest
 import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
 import android.webkit.JsResult
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -32,6 +34,7 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AlertDialog
@@ -63,7 +66,9 @@ import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 class MainActivity : AppCompatActivity() {
 
@@ -78,7 +83,18 @@ class MainActivity : AppCompatActivity() {
     private lateinit var rtoMapping: RtoMapping
 
     private val handler = Handler(Looper.getMainLooper())
-    private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val ioThreadSeq = AtomicInteger(1)
+    private val ioExecutor: ExecutorService = Executors.newFixedThreadPool(2) { r ->
+        Thread(r, "cgm-io-${ioThreadSeq.getAndIncrement()}").apply { isDaemon = true }
+    }
+
+    private var activeWebView: WebView? = null
+    private var activeDialog: AlertDialog? = null
+    private var activeJsResult: JsResult? = null
+    @Volatile
+    private var isActivityClosing: Boolean = false
+    @Volatile
+    private var keepAliveInFlight: Boolean = false
 
     private var webUserAgent: String = MOBILE_CHROME_UA
     private var isPortalLoggedIn: Boolean = false
@@ -91,13 +107,17 @@ class MainActivity : AppCompatActivity() {
     private var activeBatchRunning: Boolean = false
 
     private val persistentAlertItems: MutableList<String> = mutableListOf()
-    private var nextPersistentNotifId: Int = 2001
+    private var persistentNotifCounter: Int = 0
 
     private val keepAliveRunnable = object : Runnable {
         override fun run() {
-            if (isPortalLoggedIn) {
-                binding.webView.evaluateJavascript(PortalScripts.keepSessionAliveJs(), null)
-                CookieManager.getInstance().flush()
+            if (!isUiAlive()) return
+            if (isPortalLoggedIn && !keepAliveInFlight) {
+                keepAliveInFlight = true
+                runCatching {
+                    activeWebView?.evaluateJavascript(PortalScripts.keepSessionAliveJs(), null)
+                    CookieManager.getInstance().flush()
+                }
                 refreshSessionStatusAsync(quiet = true)
             }
             handler.postDelayed(this, 60_000L)
@@ -129,31 +149,49 @@ class MainActivity : AppCompatActivity() {
         prefs = AppPrefs(this)
         rtoMapping = RtoMapping.fromAssets(this)
 
-        setupWebView()
+        attachWebView(binding.webView)
         setupUi()
         setupBackNavigation()
         refreshAuditLogs()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        handler.removeCallbacks(keepAliveRunnable)
         handler.postDelayed(keepAliveRunnable, 60_000L)
     }
 
     override fun onResume() {
         super.onResume()
-        binding.webView.onResume()
-        binding.webView.resumeTimers()
+        activeWebView?.let { wv ->
+            runCatching {
+                wv.onResume()
+                wv.resumeTimers()
+            }
+        }
     }
 
     override fun onPause() {
-        CookieManager.getInstance().flush()
+        runCatching {
+            activeWebView?.onPause()
+            CookieManager.getInstance().flush()
+        }
         super.onPause()
     }
 
+    override fun onStop() {
+        handler.removeCallbacks(keepAliveRunnable)
+        super.onStop()
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
-    private fun setupWebView() {
+    private fun attachWebView(wv: WebView, targetUrl: String = PortalScripts.BASE_URL) {
+        activeWebView = wv
         val cm = CookieManager.getInstance()
         cm.setAcceptCookie(true)
-        cm.setAcceptThirdPartyCookies(binding.webView, true)
+        cm.setAcceptThirdPartyCookies(wv, true)
 
-        binding.webView.settings.apply {
+        wv.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
             @Suppress("DEPRECATION")
@@ -172,12 +210,12 @@ class MainActivity : AppCompatActivity() {
             userAgentString = MOBILE_CHROME_UA
             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
         }
-        webUserAgent = binding.webView.settings.userAgentString ?: MOBILE_CHROME_UA
+        webUserAgent = wv.settings.userAgentString ?: MOBILE_CHROME_UA
         if (WebViewFeature.isFeatureSupported(WebViewFeature.SAFE_BROWSING_ENABLE)) {
-            WebSettingsCompat.setSafeBrowsingEnabled(binding.webView.settings, false)
+            WebSettingsCompat.setSafeBrowsingEnabled(wv.settings, false)
         }
 
-        binding.webView.webViewClient = object : WebViewClient() {
+        wv.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val uri = request?.url ?: return false
                 val scheme = uri.scheme?.lowercase().orEmpty()
@@ -190,6 +228,7 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
+                if (!isUiAlive()) return
                 lastMainFrameError = ""
                 binding.browserProgressBar.visibility = View.VISIBLE
                 binding.browserProgressBar.progress = 15
@@ -198,27 +237,29 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
+                if (!isUiAlive()) return
                 binding.browserProgressBar.visibility = View.GONE
                 val lowerUrl = url?.lowercase().orEmpty()
                 if (!lowerUrl.startsWith("http")) return
                 if (lastMainFrameError.isNotEmpty()) {
                     return
                 }
-                CookieManager.getInstance().flush()
+                runCatching { CookieManager.getInstance().flush() }
 
                 if (lowerUrl.contains("/devicemaster/") || lowerUrl.contains("/vehiclemaster/")) {
                     val dates = GpsBullParser.computeInstallAndWarrantyDates()
-                    binding.webView.evaluateJavascript(PortalScripts.installManualAutoDefaultsHookJs(dates), null)
+                    view?.evaluateJavascript(PortalScripts.installManualAutoDefaultsHookJs(dates), null)
                 }
 
-                binding.webView.evaluateJavascript(PortalScripts.checkLoginStateJs()) { raw ->
+                view?.evaluateJavascript(PortalScripts.checkLoginStateJs()) { raw ->
+                    if (!isUiAlive()) return@evaluateJavascript
                     val json = parseJsJsonResult(raw)
                     val loggedIn = json.optBoolean("loggedIn", false)
                     val hasLogin = json.optBoolean("hasLogin", false)
                     updateSessionBadge(loggedIn)
                     if (loggedIn) {
                         updateBrowserStatus("Logged in (${shortUrl(url)}). Ready for instant automation!")
-                        ioExecutor.execute { CgmPortalClient.ensureDepotMap(webUserAgent) }
+                        runIo { CgmPortalClient.ensureDepotMap(webUserAgent) }
                         if (pendingResumeKind != PendingResumeKind.NONE) {
                             resumePendingWorkflowAfterLogin()
                         }
@@ -236,6 +277,7 @@ class MainActivity : AppCompatActivity() {
                 error: WebResourceError?
             ) {
                 super.onReceivedError(view, request, error)
+                if (!isUiAlive()) return
                 if (request?.isForMainFrame == true) {
                     binding.browserProgressBar.visibility = View.GONE
                     val code = error?.errorCode ?: 0
@@ -253,9 +295,9 @@ class MainActivity : AppCompatActivity() {
                     if (isConnAbort && !ipv4RelayApplied && WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
                         enableIpv4ProxyAndReload(request.url?.toString() ?: PortalScripts.BASE_URL)
                     } else {
-                        ioExecutor.execute {
+                        runIo {
                             val diag = CgmPortalClient.testPortalReachability(webUserAgent)
-                            runOnUiThread {
+                            runUi {
                                 updateBrowserStatus("$lastMainFrameError | $diag")
                             }
                         }
@@ -269,6 +311,7 @@ class MainActivity : AppCompatActivity() {
                 errorResponse: WebResourceResponse?
             ) {
                 super.onReceivedHttpError(view, request, errorResponse)
+                if (!isUiAlive()) return
                 if (request?.isForMainFrame == true) {
                     val code = errorResponse?.statusCode ?: 0
                     updateBrowserStatus("Portal returned HTTP $code — tap Login or Reload.")
@@ -285,14 +328,44 @@ class MainActivity : AppCompatActivity() {
                 error: SslError?
             ) {
                 handler?.cancel()
+                if (!isUiAlive()) return
                 lastMainFrameError = "SSL error (${error?.primaryError})"
                 binding.browserProgressBar.visibility = View.GONE
                 updateBrowserStatus("$lastMainFrameError: certificate check failed.")
             }
+
+            override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                val crashed = view ?: activeWebView
+                if (!isUiAlive()) return true
+                runOnUiThread {
+                    if (!isUiAlive()) return@runOnUiThread
+                    val resumeUrl = runCatching { crashed?.url }.getOrNull().orEmpty().ifBlank { PortalScripts.BASE_URL }
+                    runCatching {
+                        binding.webViewContainer.removeAllViews()
+                        crashed?.stopLoading()
+                        crashed?.webChromeClient = null
+                        crashed?.destroy()
+                    }
+                    val fresh = WebView(this@MainActivity).apply {
+                        layoutParams = FrameLayout.LayoutParams(
+                            FrameLayout.LayoutParams.MATCH_PARENT,
+                            FrameLayout.LayoutParams.MATCH_PARENT
+                        )
+                        isFocusable = true
+                        isFocusableInTouchMode = true
+                    }
+                    binding.webViewContainer.addView(fresh)
+                    prefs.appendLog("BROWSER", "WebView", "RECOVERED", "Renderer restarted (didCrash=${detail?.didCrash()})")
+                    updateBrowserStatus("Browser renderer recovered — reloading portal...")
+                    attachWebView(fresh, resumeUrl)
+                }
+                return true
+            }
         }
 
-        binding.webView.webChromeClient = object : WebChromeClient() {
+        wv.webChromeClient = object : WebChromeClient() {
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                if (!isUiAlive()) return
                 if (newProgress in 1..99) {
                     binding.browserProgressBar.visibility = View.VISIBLE
                     binding.browserProgressBar.progress = newProgress
@@ -302,6 +375,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+                if (!isUiAlive()) return false
                 if (consoleMessage?.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
                     val m = consoleMessage.message().orEmpty()
                     if (m.isNotBlank() && !isPortalLoggedIn) {
@@ -312,30 +386,58 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onJsAlert(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
-                AlertDialog.Builder(this@MainActivity)
-                    .setTitle("CGM Portal")
-                    .setMessage(message.orEmpty())
-                    .setPositiveButton("OK") { _, _ -> result?.confirm() }
-                    .setOnCancelListener { result?.cancel() }
-                    .show()
+                if (!isUiAlive()) {
+                    runCatching { result?.cancel() }
+                    return true
+                }
+                showManagedDialog(result) {
+                    AlertDialog.Builder(this@MainActivity)
+                        .setTitle("CGM Portal")
+                        .setMessage(message.orEmpty())
+                        .setPositiveButton("OK") { _, _ ->
+                            activeJsResult = null
+                            runCatching { result?.confirm() }
+                        }
+                        .setOnCancelListener {
+                            activeJsResult = null
+                            runCatching { result?.cancel() }
+                        }
+                        .create()
+                }
                 return true
             }
 
             override fun onJsConfirm(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
-                AlertDialog.Builder(this@MainActivity)
-                    .setTitle("CGM Portal")
-                    .setMessage(message.orEmpty())
-                    .setPositiveButton("OK") { _, _ -> result?.confirm() }
-                    .setNegativeButton("Cancel") { _, _ -> result?.cancel() }
-                    .setOnCancelListener { result?.cancel() }
-                    .show()
+                if (!isUiAlive()) {
+                    runCatching { result?.cancel() }
+                    return true
+                }
+                showManagedDialog(result) {
+                    AlertDialog.Builder(this@MainActivity)
+                        .setTitle("CGM Portal")
+                        .setMessage(message.orEmpty())
+                        .setPositiveButton("OK") { _, _ ->
+                            activeJsResult = null
+                            runCatching { result?.confirm() }
+                        }
+                        .setNegativeButton("Cancel") { _, _ ->
+                            activeJsResult = null
+                            runCatching { result?.cancel() }
+                        }
+                        .setOnCancelListener {
+                            activeJsResult = null
+                            runCatching { result?.cancel() }
+                        }
+                        .create()
+                }
                 return true
             }
         }
 
-        binding.webView.post {
-            if (binding.webView.url.isNullOrBlank()) {
-                binding.webView.loadUrl(PortalScripts.BASE_URL)
+        wv.post {
+            if (!isUiAlive() || activeWebView !== wv) return@post
+            if (wv.url.isNullOrBlank()) {
+                wv.loadUrl(targetUrl)
             }
         }
     }
@@ -365,8 +467,15 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnPaste.setOnClickListener {
-            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            val clipText = clipboard.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
+            val clip = runCatching {
+                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                clipboard?.primaryClip
+            }.getOrNull()
+            val clipText = if (clip != null && clip.itemCount > 0) {
+                runCatching { clip.getItemAt(0)?.coerceToText(this)?.toString().orEmpty() }.getOrDefault("")
+            } else {
+                ""
+            }
             if (clipText.isBlank()) {
                 Toast.makeText(this, "Clipboard is empty", Toast.LENGTH_SHORT).show()
             } else {
@@ -411,17 +520,17 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnBrowserBack.setOnClickListener {
-            if (binding.webView.canGoBack()) binding.webView.goBack()
+            if (activeWebView?.canGoBack() == true) activeWebView?.goBack()
         }
 
         binding.btnBrowserForward.setOnClickListener {
-            if (binding.webView.canGoForward()) binding.webView.goForward()
+            if (activeWebView?.canGoForward() == true) activeWebView?.goForward()
         }
 
         binding.btnBrowserHome.setOnClickListener {
             lastMainFrameError = ""
-            binding.webView.clearCache(false)
-            binding.webView.loadUrl(PortalScripts.BASE_URL)
+            activeWebView?.clearCache(false)
+            activeWebView?.loadUrl(PortalScripts.BASE_URL)
         }
 
         binding.btnBrowserReload.setOnClickListener {
@@ -429,9 +538,9 @@ class MainActivity : AppCompatActivity() {
                 enableIpv4ProxyAndReload(PortalScripts.BASE_URL)
             } else if (lastMainFrameError.isNotEmpty()) {
                 lastMainFrameError = ""
-                binding.webView.loadUrl(PortalScripts.BASE_URL)
+                activeWebView?.loadUrl(PortalScripts.BASE_URL)
             } else {
-                binding.webView.reload()
+                activeWebView?.reload()
             }
         }
 
@@ -449,7 +558,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnOpenReleases.setOnClickListener {
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(UpdateManager.GITHUB_RELEASES_WEB_URL)))
+            openExternalUrl(UpdateManager.GITHUB_RELEASES_WEB_URL)
         }
 
         binding.bottomNav.setOnItemSelectedListener { item ->
@@ -463,8 +572,9 @@ class MainActivity : AppCompatActivity() {
     private fun setupBackNavigation() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (binding.tabBrowser.visibility == View.VISIBLE && binding.webView.canGoBack()) {
-                    binding.webView.goBack()
+                val wv = activeWebView
+                if (binding.tabBrowser.visibility == View.VISIBLE && wv?.canGoBack() == true) {
+                    wv.goBack()
                 } else if (binding.bottomNav.selectedItemId != R.id.nav_automation) {
                     binding.bottomNav.selectedItemId = R.id.nav_automation
                 } else {
@@ -487,11 +597,15 @@ class MainActivity : AppCompatActivity() {
             R.id.nav_automation -> binding.tabAutomation.bringToFront()
             R.id.nav_browser -> {
                 binding.tabBrowser.bringToFront()
-                binding.webView.onResume()
-                binding.webView.resumeTimers()
-                binding.webView.requestFocus()
-                if (binding.webView.url.isNullOrBlank()) {
-                    binding.webView.loadUrl(PortalScripts.BASE_URL)
+                activeWebView?.let { wv ->
+                    runCatching {
+                        wv.onResume()
+                        wv.resumeTimers()
+                        wv.requestFocus()
+                        if (wv.url.isNullOrBlank()) {
+                            wv.loadUrl(PortalScripts.BASE_URL)
+                        }
+                    }
                 }
             }
             R.id.nav_settings -> {
@@ -585,9 +699,9 @@ class MainActivity : AppCompatActivity() {
         setLastStatus("Checking portal session...")
         setActionButtonsEnabled(false)
 
-        ioExecutor.execute {
+        runIo {
             val sessionCheck = CgmPortalClient.fetchUnassignedDevices(webUserAgent)
-            runOnUiThread {
+            runUi {
                 setActionButtonsEnabled(true)
                 if (sessionCheck.sessionExpired) {
                     updateSessionBadge(false)
@@ -601,13 +715,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun promptLoginAndResume(kind: PendingResumeKind) {
+        if (!isUiAlive()) return
         pendingResumeKind = kind
         updateBrowserStatus("Please solve CAPTCHA & Login — automation runs right after!")
         setLastStatus("Login + CAPTCHA required. Switched to Portal Browser.")
         binding.bottomNav.selectedItemId = R.id.nav_browser
-        val cur = binding.webView.url.orEmpty()
+        val cur = activeWebView?.url.orEmpty()
         if (!cur.contains("vtmscgm.gujarat.gov.in")) {
-            binding.webView.loadUrl(PortalScripts.BASE_URL)
+            activeWebView?.loadUrl(PortalScripts.BASE_URL)
         }
         Toast.makeText(this, "Enter CAPTCHA & tap Login. Automation will resume automatically.", Toast.LENGTH_LONG).show()
     }
@@ -617,13 +732,13 @@ class MainActivity : AppCompatActivity() {
         if (kind == PendingResumeKind.NONE) return
         pendingResumeKind = PendingResumeKind.NONE
 
-        ioExecutor.execute {
+        runIo {
             val sessionCheck = CgmPortalClient.fetchUnassignedDevices(webUserAgent)
-            runOnUiThread {
+            runUi {
                 if (sessionCheck.sessionExpired) {
                     pendingResumeKind = kind
                     updateSessionBadge(false)
-                    return@runOnUiThread
+                    return@runUi
                 }
                 updateSessionBadge(true)
                 binding.bottomNav.selectedItemId = R.id.nav_automation
@@ -667,33 +782,35 @@ class MainActivity : AppCompatActivity() {
             ${if (dev.vehicleReg.isNotEmpty()) "Vehicle Reg      : ${dev.vehicleReg}" else ""}
         """.trimIndent().trim()
 
-        AlertDialog.Builder(this)
-            .setTitle("Verify Device Master")
-            .setMessage(msg)
-            .setCancelable(false)
-            .setPositiveButton("Submit Device") { _, _ ->
-                submitDeviceFast(dev)
-            }
-            .setNeutralButton("Skip Device") { _, _ ->
-                prefs.appendLog("DEVICE", dev.imei, "SKIPPED", "Skipped by user")
-                refreshAuditLogs()
-                runVehiclePreflight(dev.imei, dev.vehicleReg)
-            }
-            .setNegativeButton("Stop Batch") { _, _ ->
-                pendingDevices.clear()
-                activeBatchRunning = false
-                setLastStatus("Stopped by user.")
-            }
-            .show()
+        showManagedDialog {
+            AlertDialog.Builder(this)
+                .setTitle("Verify Device Master")
+                .setMessage(msg)
+                .setCancelable(false)
+                .setPositiveButton("Submit Device") { _, _ ->
+                    submitDeviceFast(dev)
+                }
+                .setNeutralButton("Skip Device") { _, _ ->
+                    prefs.appendLog("DEVICE", dev.imei, "SKIPPED", "Skipped by user")
+                    refreshAuditLogs()
+                    runVehiclePreflight(dev.imei, dev.vehicleReg)
+                }
+                .setNegativeButton("Stop Batch") { _, _ ->
+                    pendingDevices.clear()
+                    activeBatchRunning = false
+                    setLastStatus("Stopped by user.")
+                }
+                .create()
+        }
     }
 
     private fun submitDeviceFast(dev: DeviceEntry) {
         setActionButtonsEnabled(false)
         setLastStatus("Submitting Device ${dev.imei}...")
 
-        ioExecutor.execute {
+        runIo {
             val res = CgmPortalClient.submitDevice(dev, webUserAgent)
-            runOnUiThread {
+            runUi {
                 setActionButtonsEnabled(true)
                 when (res.status) {
                     PortalSubmitResult.Status.SUBMITTED -> {
@@ -737,29 +854,29 @@ class MainActivity : AppCompatActivity() {
         setActionButtonsEnabled(false)
         setLastStatus("Checking IMEI $cleanImei availability in Vehicle Master...")
 
-        ioExecutor.execute {
+        runIo {
             val devListRes = CgmPortalClient.fetchUnassignedDevices(webUserAgent)
             if (devListRes.sessionExpired) {
-                runOnUiThread {
+                runUi {
                     setActionButtonsEnabled(true)
                     updateSessionBadge(false)
                     promptLoginAndResume(PendingResumeKind.VEHICLE_PREFLIGHT)
                 }
-                return@execute
+                return@runIo
             }
             if (!devListRes.ok) {
-                runOnUiThread {
+                runUi {
                     setActionButtonsEnabled(true)
                     activeBatchRunning = false
                     showErrorDialog("Vehicle Check Failed", devListRes.error)
                 }
-                return@execute
+                return@runIo
             }
 
             val deviceSrNoVal = devListRes.imeiToDeviceSrNo[cleanImei]
             if (deviceSrNoVal.isNullOrEmpty()) {
                 val msg = "Vehicle is already registered — IMEI $cleanImei is already assigned to another vehicle (not in ${devListRes.imeiToDeviceSrNo.size} unassigned devices). Stopped."
-                runOnUiThread {
+                runUi {
                     setActionButtonsEnabled(true)
                     activeBatchRunning = false
                     prefs.appendLog("VEHICLE", cleanImei, "ALREADY_REGISTERED", msg)
@@ -768,25 +885,25 @@ class MainActivity : AppCompatActivity() {
                     showPersistentAlreadyAddedBanner("Vehicle Already Registered", msg)
                     showErrorDialog("Vehicle Already Registered", msg)
                 }
-                return@execute
+                return@runIo
             }
 
             val depotRes = CgmPortalClient.ensureDepotMap(webUserAgent)
             if (depotRes.sessionExpired) {
-                runOnUiThread {
+                runUi {
                     setActionButtonsEnabled(true)
                     updateSessionBadge(false)
                     promptLoginAndResume(PendingResumeKind.VEHICLE_PREFLIGHT)
                 }
-                return@execute
+                return@runIo
             }
 
-            runOnUiThread {
+            runUi {
                 setActionButtonsEnabled(true)
                 if (!depotRes.ok) {
                     activeBatchRunning = false
                     showErrorDialog("District List Error", depotRes.error)
-                    return@runOnUiThread
+                    return@runUi
                 }
 
                 if (pendingVehicleOnlyReg.isEmpty()) {
@@ -859,19 +976,21 @@ class MainActivity : AppCompatActivity() {
             Service Type      : ${entry.serviceTypeName}
         """.trimIndent()
 
-        AlertDialog.Builder(this)
-            .setTitle("Verify Vehicle Master")
-            .setMessage(msg)
-            .setCancelable(false)
-            .setPositiveButton("Submit Vehicle") { _, _ ->
-                submitVehicleFast(entry, deviceSrNoVal, depotId, depotDisplay)
-            }
-            .setNegativeButton("Skip Vehicle") { _, _ ->
-                prefs.appendLog("VEHICLE", "${entry.vehicleReg} (${entry.imei})", "SKIPPED", "Skipped by user")
-                refreshAuditLogs()
-                processNextDevice()
-            }
-            .show()
+        showManagedDialog {
+            AlertDialog.Builder(this)
+                .setTitle("Verify Vehicle Master")
+                .setMessage(msg)
+                .setCancelable(false)
+                .setPositiveButton("Submit Vehicle") { _, _ ->
+                    submitVehicleFast(entry, deviceSrNoVal, depotId, depotDisplay)
+                }
+                .setNegativeButton("Skip Vehicle") { _, _ ->
+                    prefs.appendLog("VEHICLE", "${entry.vehicleReg} (${entry.imei})", "SKIPPED", "Skipped by user")
+                    refreshAuditLogs()
+                    processNextDevice()
+                }
+                .create()
+        }
     }
 
     private fun submitVehicleFast(
@@ -883,9 +1002,9 @@ class MainActivity : AppCompatActivity() {
         setActionButtonsEnabled(false)
         setLastStatus("Submitting Vehicle ${entry.vehicleReg} ($depotDisplay)...")
 
-        ioExecutor.execute {
+        runIo {
             val res = CgmPortalClient.submitVehicle(entry, deviceSrNoVal, depotId, webUserAgent)
-            runOnUiThread {
+            runUi {
                 setActionButtonsEnabled(true)
                 when (res.status) {
                     PortalSubmitResult.Status.SUBMITTED -> {
@@ -963,42 +1082,51 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
-        AlertDialog.Builder(this)
-            .setTitle(title)
-            .setView(dialogBinding.root)
-            .setCancelable(false)
-            .setPositiveButton("Continue") { _, _ ->
-                val reg = dialogBinding.etVehicleReg.text?.toString().orEmpty().trim()
-                val imei = if (allowEditImei) {
-                    dialogBinding.etDialogImei.text?.toString().orEmpty().trim()
-                } else {
-                    prefillImei
+        showManagedDialog {
+            AlertDialog.Builder(this)
+                .setTitle(title)
+                .setView(dialogBinding.root)
+                .setCancelable(false)
+                .setPositiveButton("Continue") { _, _ ->
+                    val reg = dialogBinding.etVehicleReg.text?.toString().orEmpty().trim()
+                    val imei = if (allowEditImei) {
+                        dialogBinding.etDialogImei.text?.toString().orEmpty().trim()
+                    } else {
+                        prefillImei
+                    }
+                    if (preloadedDeviceSrNo != null && preloadedDepotMap != null) {
+                        proceedWithVehicleEntry(reg, imei, preloadedDeviceSrNo, preloadedDepotMap)
+                    } else {
+                        runVehiclePreflight(imei, reg)
+                    }
                 }
-                if (preloadedDeviceSrNo != null && preloadedDepotMap != null) {
-                    proceedWithVehicleEntry(reg, imei, preloadedDeviceSrNo, preloadedDepotMap)
-                } else {
-                    runVehiclePreflight(imei, reg)
+                .setNegativeButton("Skip") { _, _ ->
+                    if (activeBatchRunning) {
+                        processNextDevice()
+                    } else {
+                        setLastStatus("Vehicle skipped.")
+                    }
                 }
-            }
-            .setNegativeButton("Skip") { _, _ ->
-                if (activeBatchRunning) {
-                    processNextDevice()
-                } else {
-                    setLastStatus("Vehicle skipped.")
-                }
-            }
-            .show()
+                .create()
+        }
     }
 
     private fun refreshSessionStatusAsync(quiet: Boolean) {
-        ioExecutor.execute {
-            val res = CgmPortalClient.fetchUnassignedDevices(webUserAgent)
-            runOnUiThread {
-                updateSessionBadge(!res.sessionExpired && res.ok)
-                if (!quiet && res.sessionExpired) {
-                    setLastStatus("Session expired — open Portal Browser to solve CAPTCHA.")
+        val scheduled = runIo {
+            try {
+                val res = CgmPortalClient.fetchUnassignedDevices(webUserAgent)
+                runUi {
+                    updateSessionBadge(!res.sessionExpired && res.ok)
+                    if (!quiet && res.sessionExpired) {
+                        setLastStatus("Session expired — open Portal Browser to solve CAPTCHA.")
+                    }
                 }
+            } finally {
+                keepAliveInFlight = false
             }
+        }
+        if (!scheduled) {
+            keepAliveInFlight = false
         }
     }
 
@@ -1020,8 +1148,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun getAppVersionName(): String {
         return runCatching {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.1.0"
-        }.getOrDefault("2.1.0")
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.3.0"
+        }.getOrDefault("2.3.0")
     }
 
     private fun checkForUpdatesFromUi() {
@@ -1032,9 +1160,9 @@ class MainActivity : AppCompatActivity() {
         binding.btnCheckUpdates.isEnabled = false
         binding.tvUpdateStatus.text = "Checking for updates..."
 
-        ioExecutor.execute {
+        runIo {
             val info = UpdateManager.checkForUpdates(currentVersion, token)
-            runOnUiThread {
+            runUi {
                 binding.btnCheckUpdates.isEnabled = true
                 binding.tvUpdateStatus.text = info.message
                 when (info.status) {
@@ -1042,14 +1170,16 @@ class MainActivity : AppCompatActivity() {
                     UpdateInfo.Status.UP_TO_DATE ->
                         Toast.makeText(this, info.message, Toast.LENGTH_SHORT).show()
                     UpdateInfo.Status.MANUAL_BROWSER_NEEDED -> {
-                        AlertDialog.Builder(this)
-                            .setTitle("Check for Updates")
-                            .setMessage(info.message)
-                            .setPositiveButton("Open GitHub Releases") { _, _ ->
-                                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(UpdateManager.GITHUB_RELEASES_WEB_URL)))
-                            }
-                            .setNegativeButton("Close", null)
-                            .show()
+                        showManagedDialog {
+                            AlertDialog.Builder(this)
+                                .setTitle("Check for Updates")
+                                .setMessage(info.message)
+                                .setPositiveButton("Open GitHub Releases") { _, _ ->
+                                    openExternalUrl(UpdateManager.GITHUB_RELEASES_WEB_URL)
+                                }
+                                .setNegativeButton("Close", null)
+                                .create()
+                        }
                     }
                     UpdateInfo.Status.ERROR ->
                         showErrorDialog("Update Check Failed", info.message)
@@ -1060,38 +1190,43 @@ class MainActivity : AppCompatActivity() {
 
     private fun showUpdateAvailableDialog(info: UpdateInfo, token: String) {
         val msg = "New version v${info.latestVersion} found via ${info.source} (current v${info.currentVersion}).\n\n${info.releaseNotes.take(400)}"
-        AlertDialog.Builder(this)
-            .setTitle("Update Available (v${info.latestVersion})")
-            .setMessage(msg)
-            .setPositiveButton("Download & Install") { _, _ ->
-                binding.tvUpdateStatus.text = "Downloading v${info.latestVersion}..."
-                binding.btnCheckUpdates.isEnabled = false
-                ioExecutor.execute {
-                    val dl = runCatching { UpdateManager.downloadApkFile(this, info.downloadUrl, token) }
-                    runOnUiThread {
-                        binding.btnCheckUpdates.isEnabled = true
-                        dl.onSuccess { file ->
-                            binding.tvUpdateStatus.text = "Downloaded v${info.latestVersion}. Launching installer..."
-                            UpdateManager.launchApkInstaller(this, file)
-                        }.onFailure { err ->
-                            binding.tvUpdateStatus.text = "Download failed: ${err.message}"
-                            showErrorDialog("Download Failed", err.message ?: "Unable to download APK")
+        showManagedDialog {
+            AlertDialog.Builder(this)
+                .setTitle("Update Available (v${info.latestVersion})")
+                .setMessage(msg)
+                .setPositiveButton("Download & Install") { _, _ ->
+                    binding.tvUpdateStatus.text = "Downloading v${info.latestVersion}..."
+                    binding.btnCheckUpdates.isEnabled = false
+                    runIo {
+                        val dl = runCatching { UpdateManager.downloadApkFile(this, info.downloadUrl, token) }
+                        runUi {
+                            binding.btnCheckUpdates.isEnabled = true
+                            dl.onSuccess { file ->
+                                binding.tvUpdateStatus.text = "Downloaded v${info.latestVersion}. Launching installer..."
+                                runCatching { UpdateManager.launchApkInstaller(this, file) }
+                                    .onFailure { showErrorDialog("Installer Error", it.message ?: "Unable to launch APK installer") }
+                            }.onFailure { err ->
+                                binding.tvUpdateStatus.text = "Download failed: ${err.message}"
+                                showErrorDialog("Download Failed", err.message ?: "Unable to download APK")
+                            }
                         }
                     }
                 }
-            }
-            .setNegativeButton("Later", null)
-            .show()
+                .setNegativeButton("Later", null)
+                .create()
+        }
     }
 
     private fun parseJsJsonResult(raw: String?): JSONObject {
         if (raw.isNullOrBlank() || raw == "null") return JSONObject()
-        val unquoted = if (raw.startsWith("\"") && raw.endsWith("\"")) {
-            JSONObject("{\"v\":$raw}").optString("v", "{}")
-        } else {
-            raw
-        }
-        return runCatching { JSONObject(unquoted) }.getOrElse { JSONObject() }
+        return runCatching {
+            val unquoted = if (raw.startsWith("\"") && raw.endsWith("\"")) {
+                JSONObject("{\"v\":$raw}").optString("v", "{}")
+            } else {
+                raw
+            }
+            JSONObject(unquoted)
+        }.getOrElse { JSONObject() }
     }
 
     private fun shortUrl(url: String?): String {
@@ -1152,6 +1287,7 @@ class MainActivity : AppCompatActivity() {
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
         if (canNotify) {
             runCatching {
+                val notifId = 2001 + (persistentNotifCounter++ % 10)
                 val notification = NotificationCompat.Builder(this, ALERT_CHANNEL_ID)
                     .setSmallIcon(android.R.drawable.stat_sys_warning)
                     .setContentTitle(title)
@@ -1161,41 +1297,111 @@ class MainActivity : AppCompatActivity() {
                     .setOngoing(true)
                     .setAutoCancel(false)
                     .build()
-                NotificationManagerCompat.from(this).notify(nextPersistentNotifId++, notification)
+                NotificationManagerCompat.from(this).notify(notifId, notification)
             }
         }
     }
 
+    private fun isUiAlive(): Boolean = !isActivityClosing && !isFinishing && !isDestroyed
+
+    private inline fun runUi(crossinline block: () -> Unit) {
+        if (!isUiAlive()) return
+        runOnUiThread {
+            if (!isUiAlive()) return@runOnUiThread
+            block()
+        }
+    }
+
+    private inline fun runIo(crossinline task: () -> Unit): Boolean {
+        if (isActivityClosing || ioExecutor.isShutdown) return false
+        return runCatching {
+            ioExecutor.execute {
+                if (!isActivityClosing) {
+                    runCatching { task() }
+                }
+            }
+        }.isSuccess
+    }
+
+    private fun dismissActiveDialogSafely() {
+        runCatching { activeJsResult?.cancel() }
+        activeJsResult = null
+        runCatching { activeDialog?.dismiss() }
+        activeDialog = null
+    }
+
+    private fun showManagedDialog(jsResult: JsResult? = null, builder: () -> AlertDialog) {
+        if (!isUiAlive()) {
+            runCatching { jsResult?.cancel() }
+            return
+        }
+        dismissActiveDialogSafely()
+        val dlg = runCatching { builder() }.getOrNull()
+        if (dlg == null) {
+            runCatching { jsResult?.cancel() }
+            return
+        }
+        activeJsResult = jsResult
+        activeDialog = dlg
+        dlg.setOnDismissListener {
+            if (activeJsResult === jsResult && jsResult != null) {
+                runCatching { jsResult.cancel() }
+                activeJsResult = null
+            }
+            if (activeDialog === dlg) {
+                activeDialog = null
+            }
+        }
+        runCatching { dlg.show() }.onFailure {
+            if (jsResult != null) {
+                runCatching { jsResult.cancel() }
+                activeJsResult = null
+            }
+            activeDialog = null
+        }
+    }
+
+    private fun openExternalUrl(url: String) {
+        runCatching {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        }.onFailure {
+            showErrorDialog("Open Link Failed", "No browser app found to open:\n$url")
+        }
+    }
+
     private fun showErrorDialog(title: String, message: String) {
-        AlertDialog.Builder(this)
-            .setTitle(title)
-            .setMessage(message)
-            .setPositiveButton("OK", null)
-            .show()
+        showManagedDialog {
+            AlertDialog.Builder(this)
+                .setTitle(title)
+                .setMessage(message)
+                .setPositiveButton("OK", null)
+                .create()
+        }
     }
 
     private fun enableIpv4ProxyAndReload(targetUrl: String) {
-        if (ipv4RelayApplied) return
+        if (ipv4RelayApplied || !isUiAlive()) return
         ipv4RelayApplied = true
         updateBrowserStatus("Switching WebView to direct IPv4 tunnel...")
 
-        ioExecutor.execute {
+        runIo {
             runCatching {
                 val port = Ipv4TunnelProxy.ensureStarted()
                 val cfg = ProxyConfig.Builder()
                     .addProxyRule("127.0.0.1:$port")
                     .build()
-                runOnUiThread {
+                runUi {
                     ProxyController.getInstance().setProxyOverride(
                         cfg,
                         ContextCompat.getMainExecutor(this)
                     ) {
+                        if (!isUiAlive()) return@setProxyOverride
                         lastMainFrameError = ""
-                        binding.webView.loadUrl(targetUrl)
+                        activeWebView?.loadUrl(targetUrl)
                     }
                 }
             }.onFailure { err ->
-                runOnUiThread {
+                runUi {
                     updateBrowserStatus("IPv4 tunnel setup failed: ${err.message}")
                 }
             }
@@ -1203,8 +1409,27 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        handler.removeCallbacks(keepAliveRunnable)
-        Ipv4TunnelProxy.stop()
+        isActivityClosing = true
+        handler.removeCallbacksAndMessages(null)
+        dismissActiveDialogSafely()
+        activeWebView?.let { wv ->
+            runCatching {
+                wv.stopLoading()
+                wv.webChromeClient = null
+                (wv.parent as? ViewGroup)?.removeView(wv)
+                wv.removeAllViews()
+                wv.destroy()
+            }
+        }
+        activeWebView = null
+        if (isFinishing) {
+            if (ipv4RelayApplied && WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+                runCatching {
+                    ProxyController.getInstance().clearProxyOverride(ContextCompat.getMainExecutor(this)) {}
+                }
+            }
+            Ipv4TunnelProxy.stop()
+        }
         ioExecutor.shutdownNow()
         super.onDestroy()
     }

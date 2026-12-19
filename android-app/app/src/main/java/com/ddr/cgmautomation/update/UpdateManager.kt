@@ -89,7 +89,16 @@ object UpdateManager {
                     message = "GitHub HTTP $code"
                 )
             }
-            val body = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
+            val body = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
+                val sb = StringBuilder()
+                val buf = CharArray(4096)
+                while (sb.length < 512 * 1024) {
+                    val n = reader.read(buf)
+                    if (n <= 0) break
+                    sb.append(buf, 0, n)
+                }
+                sb.toString()
+            }
             val json = JSONObject(body)
             val tag = json.optString("tag_name", "").removePrefix("v")
             val notes = json.optString("body", "")
@@ -160,6 +169,9 @@ object UpdateManager {
                 }
             }
             return outFile
+        } catch (t: Throwable) {
+            runCatching { outFile.delete() }
+            throw t
         } finally {
             conn.disconnect()
         }

@@ -138,4 +138,52 @@ class GpsBullParserTest {
 
         assertEquals("vtmscgm.gujarat.gov.in" to 443, Ipv4TunnelProxy.parseConnectTarget("CONNECT vtmscgm.gujarat.gov.in:443 HTTP/1.1"))
     }
+
+    @Test
+    fun ipv4TunnelProxyRelaysAndClosesCleanly() {
+        val echoServer = java.net.ServerSocket(0, 4, java.net.InetAddress.getLoopbackAddress())
+        val serverThread = Thread {
+            runCatching {
+                echoServer.accept().use { sock ->
+                    val input = sock.getInputStream()
+                    val out = sock.getOutputStream()
+                    val req = ByteArray(4)
+                    val n = input.read(req)
+                    if (n > 0) {
+                        out.write(req, 0, n)
+                        out.flush()
+                    }
+                    // Immediately close upstream without reading more — tests that client read does not deadlock.
+                }
+            }
+        }
+        serverThread.isDaemon = true
+        serverThread.start()
+
+        val proxyPort = Ipv4TunnelProxy.ensureStarted()
+        try {
+            java.net.Socket("127.0.0.1", proxyPort).use { client ->
+                client.soTimeout = 5000
+                val out = client.getOutputStream()
+                val input = client.getInputStream()
+                out.write("CONNECT 127.0.0.1:${echoServer.localPort} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".toByteArray())
+                out.flush()
+
+                val hdrBuf = ByteArray(64)
+                val hdrLen = input.read(hdrBuf)
+                val hdrStr = String(hdrBuf, 0, hdrLen)
+                assertTrue(hdrStr.startsWith("HTTP/1.1 200"))
+
+                out.write("PING".toByteArray())
+                out.flush()
+
+                val replyBuf = ByteArray(16)
+                val replyLen = input.read(replyBuf)
+                assertEquals("PING", String(replyBuf, 0, replyLen))
+            }
+        } finally {
+            runCatching { echoServer.close() }
+            Ipv4TunnelProxy.stop()
+        }
+    }
 }
