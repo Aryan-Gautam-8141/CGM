@@ -92,6 +92,15 @@ class GpsBullParserTest {
         assertEquals("DEVBHUMIDWARKA", rto.resolveFromReg("GJ37AA1234").district)
         assertEquals("KACHCHH_WEST", rto.resolveFromReg("GJ12AA1234").district)
         assertEquals("Other State", rto.resolveFromReg("MH04AB1234").district)
+
+        for (partial in listOf("", "G", "GJ", "GJ1", "GJ16")) {
+            val res = runCatching { GpsBullParser.normalizeVehicleReg(partial) }
+            if (partial == "GJ16") {
+                assertTrue(res.isSuccess)
+            } else {
+                assertTrue(res.isFailure)
+            }
+        }
     }
 
     @Test
@@ -137,6 +146,43 @@ class GpsBullParserTest {
         assertEquals("147" to "AHMEDABAD", map["NORM:AHMEDABAD"])
 
         assertEquals("vtmscgm.gujarat.gov.in" to 443, Ipv4TunnelProxy.parseConnectTarget("CONNECT vtmscgm.gujarat.gov.in:443 HTTP/1.1"))
+        assertEquals(null, Ipv4TunnelProxy.parseConnectTarget("CONNECT bad host:443 HTTP/1.1"))
+        assertEquals(null, Ipv4TunnelProxy.parseConnectTarget("CONNECT vtmscgm.gujarat.gov.in:99999 HTTP/1.1"))
+
+        assertTrue(CgmPortalClient.isAllowedPortalUrl("https://vtmscgm.gujarat.gov.in/DeviceMaster/AddData"))
+        assertTrue(!CgmPortalClient.isAllowedPortalUrl("http://vtmscgm.gujarat.gov.in/DeviceMaster/AddData"))
+        assertTrue(!CgmPortalClient.isAllowedPortalUrl("https://evil.example.com/DeviceMaster/AddData"))
+
+        assertTrue(UpdateManager.isTrustedDownloadUrl("https://github.com/ddrchromebook-tech/CGM/releases/download/v2.4.0/app.apk"))
+        assertTrue(UpdateManager.isTrustedDownloadUrl("https://api.github.com/repos/ddrchromebook-tech/CGM/releases/assets/123"))
+        assertTrue(!UpdateManager.isTrustedDownloadUrl("http://github.com/ddrchromebook-tech/CGM/releases/download/v2.4.0/app.apk"))
+        assertTrue(!UpdateManager.isTrustedDownloadUrl("https://evil.example.com/app.apk"))
+
+        assertTrue(GpsBullParser.isValidImei("864000082287660"))
+        assertTrue(!GpsBullParser.isValidImei("012345678901234"))
+        assertTrue(!GpsBullParser.isValidImei("12345"))
+
+        val publicIp = java.net.InetAddress.getByAddress(byteArrayOf(103.toByte(), 234.toByte(), 162.toByte(), 150.toByte()))
+        val privateIp = java.net.InetAddress.getByAddress(byteArrayOf(192.toByte(), 168.toByte(), 1.toByte(), 1.toByte()))
+        val loopbackIp = java.net.InetAddress.getLoopbackAddress()
+        val cgnatIp = java.net.InetAddress.getByAddress(byteArrayOf(100.toByte(), 64.toByte(), 0.toByte(), 1.toByte()))
+        assertTrue(Ipv4TunnelProxy.isAllowedUpstream(publicIp, 443, null))
+        assertTrue(!Ipv4TunnelProxy.isAllowedUpstream(publicIp, 80, null))
+        assertTrue(!Ipv4TunnelProxy.isAllowedUpstream(privateIp, 443, null))
+        assertTrue(!Ipv4TunnelProxy.isAllowedUpstream(loopbackIp, 443, null))
+        assertTrue(!Ipv4TunnelProxy.isAllowedUpstream(cgnatIp, 443, null))
+
+        val tmpZip = File.createTempFile("apktest", ".bin")
+        val tmpBad = File.createTempFile("apkbad", ".bin")
+        try {
+            tmpZip.writeBytes(byteArrayOf(0x50, 0x4B, 0x03, 0x04, 0x00))
+            tmpBad.writeBytes("<html>not an apk</html>".toByteArray())
+            assertTrue(UpdateManager.hasZipMagicHeader(tmpZip))
+            assertTrue(!UpdateManager.hasZipMagicHeader(tmpBad))
+        } finally {
+            tmpZip.delete()
+            tmpBad.delete()
+        }
     }
 
     @Test
@@ -162,6 +208,32 @@ class GpsBullParserTest {
 
         val proxyPort = Ipv4TunnelProxy.ensureStarted()
         try {
+            // Confirm disallowed non-443 loopback target is blocked with 403 by default.
+            java.net.Socket("127.0.0.1", proxyPort).use { client ->
+                client.soTimeout = 5000
+                val out = client.getOutputStream()
+                val input = client.getInputStream()
+                out.write("CONNECT 127.0.0.1:${echoServer.localPort} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".toByteArray())
+                out.flush()
+                val hdrBuf = ByteArray(64)
+                val hdrLen = input.read(hdrBuf)
+                assertTrue(String(hdrBuf, 0, hdrLen).startsWith("HTTP/1.1 403"))
+            }
+
+            // Confirm plaintext HTTP proxying is rejected with 405.
+            java.net.Socket("127.0.0.1", proxyPort).use { client ->
+                client.soTimeout = 5000
+                val out = client.getOutputStream()
+                val input = client.getInputStream()
+                out.write("GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n".toByteArray())
+                out.flush()
+                val hdrBuf = ByteArray(64)
+                val hdrLen = input.read(hdrBuf)
+                assertTrue(String(hdrBuf, 0, hdrLen).startsWith("HTTP/1.1 405"))
+            }
+
+            // Allow strictly the echo server port for the tunnel relay verification.
+            Ipv4TunnelProxy.testAllowedLoopbackPort = echoServer.localPort
             java.net.Socket("127.0.0.1", proxyPort).use { client ->
                 client.soTimeout = 5000
                 val out = client.getOutputStream()
@@ -182,6 +254,7 @@ class GpsBullParserTest {
                 assertEquals("PING", String(replyBuf, 0, replyLen))
             }
         } finally {
+            Ipv4TunnelProxy.testAllowedLoopbackPort = null
             runCatching { echoServer.close() }
             Ipv4TunnelProxy.stop()
         }

@@ -197,9 +197,9 @@ class MainActivity : AppCompatActivity() {
             @Suppress("DEPRECATION")
             databaseEnabled = true
             loadsImagesAutomatically = true
-            allowContentAccess = true
+            allowContentAccess = false
             allowFileAccess = false
-            javaScriptCanOpenWindowsAutomatically = true
+            javaScriptCanOpenWindowsAutomatically = false
             setSupportMultipleWindows(false)
             useWideViewPort = true
             loadWithOverviewMode = false
@@ -208,7 +208,7 @@ class MainActivity : AppCompatActivity() {
             displayZoomControls = false
             cacheMode = WebSettings.LOAD_DEFAULT
             userAgentString = MOBILE_CHROME_UA
-            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
         }
         webUserAgent = wv.settings.userAgentString ?: MOBILE_CHROME_UA
         if (WebViewFeature.isFeatureSupported(WebViewFeature.SAFE_BROWSING_ENABLE)) {
@@ -218,11 +218,16 @@ class MainActivity : AppCompatActivity() {
         wv.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val uri = request?.url ?: return false
-                val scheme = uri.scheme?.lowercase().orEmpty()
-                if (scheme == "http" || scheme == "https") {
+                val scheme = uri.scheme?.lowercase(Locale.US).orEmpty()
+                val host = uri.host?.lowercase(Locale.US).orEmpty()
+                if (scheme == "https" && (host == "vtmscgm.gujarat.gov.in" || host.endsWith(".gujarat.gov.in"))) {
                     return false
                 }
-                runCatching { startActivity(Intent(Intent.ACTION_VIEW, uri)) }
+                if (scheme == "https" && host.isNotEmpty()) {
+                    openExternalUrl(uri.toString())
+                    return true
+                }
+                // Block insecure http://, file://, content://, javascript:, and intent:// navigations.
                 return true
             }
 
@@ -393,7 +398,7 @@ class MainActivity : AppCompatActivity() {
                 showManagedDialog(result) {
                     AlertDialog.Builder(this@MainActivity)
                         .setTitle("CGM Portal")
-                        .setMessage(message.orEmpty())
+                        .setMessage(message.orEmpty().take(1000))
                         .setPositiveButton("OK") { _, _ ->
                             activeJsResult = null
                             runCatching { result?.confirm() }
@@ -415,7 +420,7 @@ class MainActivity : AppCompatActivity() {
                 showManagedDialog(result) {
                     AlertDialog.Builder(this@MainActivity)
                         .setTitle("CGM Portal")
-                        .setMessage(message.orEmpty())
+                        .setMessage(message.orEmpty().take(1000))
                         .setPositiveButton("OK") { _, _ ->
                             activeJsResult = null
                             runCatching { result?.confirm() }
@@ -621,6 +626,11 @@ class MainActivity : AppCompatActivity() {
             binding.tvParsedPreview.text = "Paste GPSBull AI details above to preview IMEI, ICCID, E SIM 1 & E SIM 2."
             return
         }
+        if (rawText.length > 50_000) {
+            binding.tvParsedPreview.setTextColor(getColor(R.color.cgm_error))
+            binding.tvParsedPreview.text = "Input too large (max 50,000 characters)."
+            return
+        }
         runCatching { GpsBullParser.parseDevices(rawText) }
             .onSuccess { devices ->
                 binding.tvParsedPreview.setTextColor(getColor(R.color.cgm_text))
@@ -640,7 +650,9 @@ class MainActivity : AppCompatActivity() {
                 }
                 val mainReg = binding.etVehicleRegMain.text?.toString().orEmpty().trim()
                 if (mainReg.isNotEmpty() && devices.size == 1 && devices[0].vehicleReg.isEmpty()) {
-                    sb.append("Vehicle Section  : ${GpsBullParser.normalizeVehicleReg(mainReg)}\n")
+                    val normalizedPreview = runCatching { GpsBullParser.normalizeVehicleReg(mainReg) }
+                        .getOrElse { mainReg.uppercase(Locale.US) }
+                    sb.append("\nVehicle Section  : $normalizedPreview")
                 }
                 binding.tvParsedPreview.text = sb.toString().trimEnd()
             }
@@ -849,8 +861,25 @@ class MainActivity : AppCompatActivity() {
 
     private fun runVehiclePreflight(imei: String, prefilledReg: String) {
         val cleanImei = imei.trim()
+        val cleanReg = prefilledReg.trim()
+        if (!GpsBullParser.isValidImei(cleanImei)) {
+            activeBatchRunning = false
+            showErrorDialog("Invalid Device IMEI", "Please enter a valid Device IMEI (7-22 digits).")
+            return
+        }
+        if (cleanReg.isNotEmpty()) {
+            val precheck = runCatching { GpsBullParser.buildVehicleEntry(cleanReg, cleanImei, rtoMapping) }
+            if (precheck.isFailure) {
+                activeBatchRunning = false
+                showErrorDialog(
+                    "Invalid Vehicle Input",
+                    precheck.exceptionOrNull()?.message ?: "Invalid Vehicle Reg or IMEI"
+                )
+                return
+            }
+        }
         pendingVehicleOnlyImei = cleanImei
-        pendingVehicleOnlyReg = prefilledReg.trim()
+        pendingVehicleOnlyReg = cleanReg
         setActionButtonsEnabled(false)
         setLastStatus("Checking IMEI $cleanImei availability in Vehicle Master...")
 
@@ -1083,23 +1112,11 @@ class MainActivity : AppCompatActivity() {
         })
 
         showManagedDialog {
-            AlertDialog.Builder(this)
+            val dlg = AlertDialog.Builder(this)
                 .setTitle(title)
                 .setView(dialogBinding.root)
                 .setCancelable(false)
-                .setPositiveButton("Continue") { _, _ ->
-                    val reg = dialogBinding.etVehicleReg.text?.toString().orEmpty().trim()
-                    val imei = if (allowEditImei) {
-                        dialogBinding.etDialogImei.text?.toString().orEmpty().trim()
-                    } else {
-                        prefillImei
-                    }
-                    if (preloadedDeviceSrNo != null && preloadedDepotMap != null) {
-                        proceedWithVehicleEntry(reg, imei, preloadedDeviceSrNo, preloadedDepotMap)
-                    } else {
-                        runVehiclePreflight(imei, reg)
-                    }
-                }
+                .setPositiveButton("Continue", null)
                 .setNegativeButton("Skip") { _, _ ->
                     if (activeBatchRunning) {
                         processNextDevice()
@@ -1108,6 +1125,40 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 .create()
+            dlg.setOnShowListener {
+                dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                    val regRaw = dialogBinding.etVehicleReg.text?.toString().orEmpty().trim()
+                    val imeiRaw = if (allowEditImei) {
+                        dialogBinding.etDialogImei.text?.toString().orEmpty().trim()
+                    } else {
+                        prefillImei.trim()
+                    }
+                    dialogBinding.etVehicleReg.error = null
+                    dialogBinding.etDialogImei.error = null
+
+                    if (allowEditImei && !GpsBullParser.isValidImei(imeiRaw)) {
+                        dialogBinding.etDialogImei.error = "Enter valid IMEI (7-22 digits)"
+                        dialogBinding.etDialogImei.requestFocus()
+                        return@setOnClickListener
+                    }
+
+                    val validated = runCatching {
+                        GpsBullParser.buildVehicleEntry(regRaw, imeiRaw, rtoMapping)
+                    }.getOrElse { err ->
+                        dialogBinding.etVehicleReg.error = err.message ?: "Enter valid Vehicle Reg No"
+                        dialogBinding.etVehicleReg.requestFocus()
+                        return@setOnClickListener
+                    }
+
+                    dlg.dismiss()
+                    if (preloadedDeviceSrNo != null && preloadedDepotMap != null) {
+                        proceedWithVehicleEntry(validated.vehicleReg, validated.imei, preloadedDeviceSrNo, preloadedDepotMap)
+                    } else {
+                        runVehiclePreflight(validated.imei, validated.vehicleReg)
+                    }
+                }
+            }
+            dlg
         }
     }
 
@@ -1148,8 +1199,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun getAppVersionName(): String {
         return runCatching {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.3.0"
-        }.getOrDefault("2.3.0")
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.4.0"
+        }.getOrDefault("2.4.0")
     }
 
     private fun checkForUpdatesFromUi() {
@@ -1202,6 +1253,20 @@ class MainActivity : AppCompatActivity() {
                         runUi {
                             binding.btnCheckUpdates.isEnabled = true
                             dl.onSuccess { file ->
+                                if (!UpdateManager.canInstallPackages(this)) {
+                                    binding.tvUpdateStatus.text = "Allow \"Install unknown apps\" permission, then tap again."
+                                    showManagedDialog {
+                                        AlertDialog.Builder(this)
+                                            .setTitle("Install Permission Required")
+                                            .setMessage("Please allow installing unknown apps for CGM Automation to install v${info.latestVersion}.")
+                                            .setPositiveButton("Open Settings") { _, _ ->
+                                                runCatching { UpdateManager.openInstallPermissionSettings(this) }
+                                            }
+                                            .setNegativeButton("Cancel", null)
+                                            .create()
+                                    }
+                                    return@onSuccess
+                                }
                                 binding.tvUpdateStatus.text = "Downloaded v${info.latestVersion}. Launching installer..."
                                 runCatching { UpdateManager.launchApkInstaller(this, file) }
                                     .onFailure { showErrorDialog("Installer Error", it.message ?: "Unable to launch APK installer") }
@@ -1362,8 +1427,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openExternalUrl(url: String) {
+        val parsed = runCatching { Uri.parse(url) }.getOrNull()
+        if (parsed == null || !parsed.scheme.equals("https", ignoreCase = true)) {
+            showErrorDialog("Blocked Link", "Only HTTPS links can be opened.")
+            return
+        }
         runCatching {
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+            startActivity(Intent(Intent.ACTION_VIEW, parsed))
         }.onFailure {
             showErrorDialog("Open Link Failed", "No browser app found to open:\n$url")
         }
@@ -1389,6 +1459,7 @@ class MainActivity : AppCompatActivity() {
                 val port = Ipv4TunnelProxy.ensureStarted()
                 val cfg = ProxyConfig.Builder()
                     .addProxyRule("127.0.0.1:$port")
+                    .addBypassRule("<local>")
                     .build()
                 runUi {
                     ProxyController.getInstance().setProxyOverride(

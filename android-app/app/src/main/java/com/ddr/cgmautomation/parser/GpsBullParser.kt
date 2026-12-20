@@ -94,6 +94,9 @@ object GpsBullParser {
     private val SIM_REGEX = Regex("^[1-9][0-9]{9,29}$")
     private val REG_REGEX = Regex("^[A-Z]{2}[0-9]{1,2}[A-Z0-9]{1,25}$")
 
+    fun isValidImei(rawImei: String): Boolean =
+        IMEI_REGEX.matches(rawImei.replace(Regex("\\s+"), ""))
+
     fun splitDeviceBlocks(rawText: String): List<String> {
         if (rawText.isBlank()) return emptyList()
         val lines = rawText.replace("\r\n", "\n").trim().split("\n")

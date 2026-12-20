@@ -133,7 +133,7 @@ object CgmPortalClient {
             val arr = JSONArray(res.body)
             val map = LinkedHashMap<String, String>(arr.length())
             for (i in 0 until arr.length()) {
-                val obj = arr.getJSONObject(i)
+                val obj = arr.optJSONObject(i) ?: continue
                 val text = obj.optString("Text", "").trim()
                 val valStr = obj.opt("Value")?.toString()?.trim().orEmpty()
                 if (text.isNotEmpty() && valStr.isNotEmpty()) {
@@ -385,7 +385,7 @@ object CgmPortalClient {
             "5" -> PortalSubmitResult(PortalSubmitResult.Status.ERROR, code, "Device SIM no already exists.")
             "3" -> PortalSubmitResult(PortalSubmitResult.Status.ERROR, code, "Device could not be inserted.")
             "0" -> PortalSubmitResult(PortalSubmitResult.Status.ERROR, code, "Please try again after some time.")
-            else -> PortalSubmitResult(PortalSubmitResult.Status.ERROR, code, "Unexpected portal status ($code): $jsonStr")
+            else -> PortalSubmitResult(PortalSubmitResult.Status.ERROR, code, "Unexpected portal status ($code): ${jsonStr.take(200)}")
         }
     }
 
@@ -408,7 +408,7 @@ object CgmPortalClient {
             "5" -> PortalSubmitResult(PortalSubmitResult.Status.ERROR, code, "Please select a reason before disabling the vehicle.")
             "3" -> PortalSubmitResult(PortalSubmitResult.Status.ERROR, code, "Vehicle could not be inserted.")
             "0" -> PortalSubmitResult(PortalSubmitResult.Status.ERROR, code, "Something went wrong, please try again later.")
-            else -> PortalSubmitResult(PortalSubmitResult.Status.ERROR, code, "Unexpected portal status ($code): $jsonStr")
+            else -> PortalSubmitResult(PortalSubmitResult.Status.ERROR, code, "Unexpected portal status ($code): ${jsonStr.take(200)}")
         }
     }
 
@@ -433,7 +433,7 @@ object CgmPortalClient {
                     runCatching {
                         val arr = JSONArray(arrText)
                         for (i in 0 until arr.length()) {
-                            val obj = arr.getJSONObject(i)
+                            val obj = arr.optJSONObject(i) ?: continue
                             val t = obj.optString("Text", "").trim()
                             val v = obj.opt("Value")?.toString()?.trim().orEmpty()
                             if (t.isNotEmpty() && v.isNotEmpty()) {
@@ -552,6 +552,13 @@ object CgmPortalClient {
         }
     }
 
+    internal fun isAllowedPortalUrl(urlStr: String): Boolean = runCatching {
+        val u = URL(urlStr)
+        u.protocol.equals("https", ignoreCase = true) &&
+            u.host.equals("vtmscgm.gujarat.gov.in", ignoreCase = true) &&
+            (u.port == -1 || u.port == 443)
+    }.getOrDefault(false)
+
     private fun httpRequest(
         urlStr: String,
         method: String,
@@ -561,6 +568,7 @@ object CgmPortalClient {
         body: String?,
         ajax: Boolean
     ): HttpRes {
+        require(isAllowedPortalUrl(urlStr)) { "Blocked non-portal URL: $urlStr" }
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             if (this is HttpsURLConnection) {
                 sslSocketFactory = ipv4SslSocketFactory
@@ -594,9 +602,10 @@ object CgmPortalClient {
             val code = conn.responseCode
             runCatching {
                 val cm = CookieManager.getInstance()
-                conn.headerFields["Set-Cookie"]?.forEach { sc ->
-                    cm.setCookie(BASE_URL, sc)
-                }
+                conn.headerFields.entries
+                    .filter { it.key?.equals("Set-Cookie", ignoreCase = true) == true }
+                    .flatMap { it.value.orEmpty() }
+                    .forEach { sc -> cm.setCookie(BASE_URL, sc) }
                 cm.flush()
             }
 

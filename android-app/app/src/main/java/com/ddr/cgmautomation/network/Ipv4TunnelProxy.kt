@@ -10,7 +10,6 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
-import java.net.URI
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -21,16 +20,21 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Local loopback HTTP/CONNECT proxy that forces IPv4 resolution first for upstream hosts,
+ * Local loopback HTTPS CONNECT proxy that forces IPv4 resolution first for upstream hosts,
  * bypassing broken dual-stack IPv6 routes that trigger net::ERR_CONNECTION_ABORTED in WebView.
- * TLS remains strictly end-to-end between WebView and the remote server.
+ * Strictly allows only CONNECT tunnels to port 443 on public IP addresses (TLS stays end-to-end).
  */
 object Ipv4TunnelProxy {
+    private const val MAX_ACTIVE_SOCKETS = 64
+
     @Volatile
     private var serverSocket: ServerSocket? = null
 
     @Volatile
     private var boundPort: Int = -1
+
+    @Volatile
+    internal var testAllowedLoopbackPort: Int? = null
 
     private val lock = Any()
     private val activeSockets = ConcurrentHashMap.newKeySet<Socket>()
@@ -96,15 +100,49 @@ object Ipv4TunnelProxy {
         if (parts.size < 2 || !parts[0].equals("CONNECT", ignoreCase = true)) return null
         val authority = parts[1]
         val colonIdx = authority.lastIndexOf(':')
-        if (colonIdx <= 0) return authority to 443
+        if (colonIdx <= 0 || colonIdx == authority.lastIndex) return null
         val host = authority.substring(0, colonIdx).trim('[', ']')
-        val port = authority.substring(colonIdx + 1).toIntOrNull() ?: 443
+        if (host.isEmpty() || host.length > 253 || host.any { it.isWhitespace() || it.code < 33 || it.code > 126 }) {
+            return null
+        }
+        val port = authority.substring(colonIdx + 1).toIntOrNull() ?: return null
+        if (port !in 1..65535) return null
         return host to port
+    }
+
+    internal fun isAllowedUpstream(addr: InetAddress, port: Int, allowLoopbackPort: Int? = testAllowedLoopbackPort): Boolean {
+        if (allowLoopbackPort != null && addr.isLoopbackAddress && port == allowLoopbackPort) {
+            return true
+        }
+        if (port != 443) return false
+        if (addr.isLoopbackAddress ||
+            addr.isAnyLocalAddress ||
+            addr.isLinkLocalAddress ||
+            addr.isSiteLocalAddress ||
+            addr.isMulticastAddress
+        ) {
+            return false
+        }
+        if (addr is Inet4Address) {
+            val bytes = addr.address
+            val b0 = bytes[0].toInt() and 0xFF
+            val b1 = bytes[1].toInt() and 0xFF
+            // Block 0.0.0.0/8, CGNAT 100.64.0.0/10, benchmark 198.18.0.0/15, reserved >= 240.0.0.0
+            if (b0 == 0) return false
+            if (b0 == 100 && b1 in 64..127) return false
+            if (b0 == 198 && (b1 == 18 || b1 == 19)) return false
+            if (b0 >= 240) return false
+        }
+        return true
     }
 
     private fun acceptLoop(ss: ServerSocket) {
         while (!ss.isClosed) {
             val client = runCatching { ss.accept() }.getOrNull() ?: break
+            if (activeSockets.size >= MAX_ACTIVE_SOCKETS) {
+                runCatching { client.close() }
+                continue
+            }
             activeSockets.add(client)
             val accepted = runCatching {
                 relayExecutor.execute { handleClient(client) }
@@ -124,63 +162,35 @@ object Ipv4TunnelProxy {
             val clientOut = BufferedOutputStream(client.getOutputStream())
             val headerBytes = readHeaderBlock(clientIn) ?: return
             val headerText = String(headerBytes, Charsets.ISO_8859_1)
-            val lines = headerText.split("\r\n")
-            val requestLine = lines.firstOrNull().orEmpty()
+            val requestLine = headerText.substringBefore("\r\n")
+
+            if (!requestLine.startsWith("CONNECT ", ignoreCase = true)) {
+                sendSimpleResponse(clientOut, "405 Method Not Allowed")
+                return
+            }
 
             val connectTarget = parseConnectTarget(requestLine)
-            if (connectTarget != null) {
-                val (host, port) = connectTarget
-                val addr = resolvePreferIpv4(host)
-                if (addr.isLoopbackAddress && port == boundPort) {
-                    return
-                }
-                val up = Socket()
-                upstream = up
-                activeSockets.add(up)
-                up.connect(InetSocketAddress(addr, port), 10_000)
-                client.soTimeout = 120_000
-                up.soTimeout = 120_000
-
-                clientOut.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
-                clientOut.flush()
-
-                pumpBidirectional(client, clientIn, clientOut, up, up.getInputStream(), up.getOutputStream())
-            } else {
-                val parts = requestLine.split(Regex("\\s+"))
-                if (parts.size < 3) return
-                val method = parts[0]
-                val uri = URI(parts[1])
-                val host = uri.host ?: return
-                val port = if (uri.port > 0) uri.port else 80
-                val path = (uri.rawPath ?: "/").ifEmpty { "/" } + (uri.rawQuery?.let { "?$it" } ?: "")
-
-                val addr = resolvePreferIpv4(host)
-                if (addr.isLoopbackAddress && port == boundPort) {
-                    return
-                }
-                val up = Socket()
-                upstream = up
-                activeSockets.add(up)
-                up.connect(InetSocketAddress(addr, port), 10_000)
-                client.soTimeout = 120_000
-                up.soTimeout = 120_000
-
-                val upOut = BufferedOutputStream(up.getOutputStream())
-                val rewritten = buildString {
-                    append("$method $path ${parts[2]}\r\n")
-                    for (i in 1 until lines.size) {
-                        val line = lines[i]
-                        if (line.isBlank()) break
-                        if (line.startsWith("Proxy-Connection:", ignoreCase = true)) continue
-                        append(line).append("\r\n")
-                    }
-                    append("Connection: close\r\n\r\n")
-                }
-                upOut.write(rewritten.toByteArray(Charsets.ISO_8859_1))
-                upOut.flush()
-
-                pumpBidirectional(client, clientIn, clientOut, up, up.getInputStream(), upOut)
+            if (connectTarget == null) {
+                sendSimpleResponse(clientOut, "400 Bad Request")
+                return
             }
+
+            val (host, port) = connectTarget
+            val addr = resolvePreferIpv4(host)
+            if ((addr.isLoopbackAddress && port == boundPort) || !isAllowedUpstream(addr, port)) {
+                sendSimpleResponse(clientOut, "403 Forbidden")
+                return
+            }
+
+            val up = Socket()
+            upstream = up
+            activeSockets.add(up)
+            up.connect(InetSocketAddress(addr, port), 10_000)
+            client.soTimeout = 120_000
+            up.soTimeout = 120_000
+
+            sendSimpleResponse(clientOut, "200 Connection Established")
+            pumpBidirectional(client, clientIn, clientOut, up, up.getInputStream(), up.getOutputStream())
         } catch (_: Throwable) {
         } finally {
             upstream?.let {
@@ -189,6 +199,15 @@ object Ipv4TunnelProxy {
             }
             activeSockets.remove(client)
             runCatching { client.close() }
+        }
+    }
+
+    private fun sendSimpleResponse(out: OutputStream, status: String) {
+        runCatching {
+            out.write("HTTP/1.1 $status\r\nConnection: close\r\n\r\n".takeIf {
+                !status.startsWith("200")
+            }?.toByteArray(Charsets.ISO_8859_1) ?: "HTTP/1.1 $status\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
+            out.flush()
         }
     }
 
@@ -207,7 +226,7 @@ object Ipv4TunnelProxy {
                 else -> 0
             }
         }
-        return baos.toByteArray()
+        return null
     }
 
     private fun pumpBidirectional(
@@ -228,17 +247,12 @@ object Ipv4TunnelProxy {
                     runCatching { client.close() }
                 }
             }
-        }.getOrNull()
-
-        if (reverseFuture == null) {
-            return
-        }
+        }.getOrNull() ?: return
 
         try {
             pipe(upIn, clientOut)
             runCatching { if (!client.isClosed) client.shutdownOutput() }
         } finally {
-            // Wait briefly for half-closed reverse stream to drain, then close sockets so threads never leak.
             runCatching { reverseFuture.get(1500L, TimeUnit.MILLISECONDS) }
             runCatching { up.close() }
             runCatching { client.close() }
