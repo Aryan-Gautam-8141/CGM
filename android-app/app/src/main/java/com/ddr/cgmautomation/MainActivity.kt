@@ -51,6 +51,7 @@ import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewFeature
 import com.ddr.cgmautomation.browser.PortalScripts
 import com.ddr.cgmautomation.databinding.ActivityMainBinding
+import com.ddr.cgmautomation.databinding.DialogUpdateAvailableBinding
 import com.ddr.cgmautomation.databinding.DialogVehicleRegBinding
 import com.ddr.cgmautomation.model.DeviceEntry
 import com.ddr.cgmautomation.model.VehicleEntry
@@ -68,6 +69,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class MainActivity : AppCompatActivity() {
@@ -108,6 +110,8 @@ class MainActivity : AppCompatActivity() {
 
     private val persistentAlertItems: MutableList<String> = mutableListOf()
     private var persistentNotifCounter: Int = 0
+    private var hasAutoCheckedUpdate: Boolean = false
+    private var hasShownAutoUpdateDialog: Boolean = false
 
     private val keepAliveRunnable = object : Runnable {
         override fun run() {
@@ -153,6 +157,7 @@ class MainActivity : AppCompatActivity() {
         setupUi()
         setupBackNavigation()
         refreshAuditLogs()
+        handler.postDelayed({ checkForUpdatesAutomatically() }, 1500L)
     }
 
     override fun onStart() {
@@ -1199,8 +1204,32 @@ class MainActivity : AppCompatActivity() {
 
     private fun getAppVersionName(): String {
         return runCatching {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.4.0"
-        }.getOrDefault("2.4.0")
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.5.0"
+        }.getOrDefault("2.5.0")
+    }
+
+    private fun checkForUpdatesAutomatically() {
+        if (hasAutoCheckedUpdate || !isUiAlive()) return
+        hasAutoCheckedUpdate = true
+        val token = prefs.githubToken
+        val currentVersion = getAppVersionName()
+
+        runIo {
+            val info = UpdateManager.checkForUpdates(currentVersion, token)
+            runUi {
+                if (info.status == UpdateInfo.Status.UPDATE_AVAILABLE || info.status == UpdateInfo.Status.UP_TO_DATE) {
+                    binding.tvUpdateStatus.text = info.message
+                }
+                if (info.status == UpdateInfo.Status.UPDATE_AVAILABLE &&
+                    !hasShownAutoUpdateDialog &&
+                    activeDialog == null &&
+                    !activeBatchRunning
+                ) {
+                    hasShownAutoUpdateDialog = true
+                    showUpdateAvailableDialog(info, token)
+                }
+            }
+        }
     }
 
     private fun checkForUpdatesFromUi() {
@@ -1240,45 +1269,93 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showUpdateAvailableDialog(info: UpdateInfo, token: String) {
-        val msg = "New version v${info.latestVersion} found via ${info.source} (current v${info.currentVersion}).\n\n${info.releaseNotes.take(400)}"
-        showManagedDialog {
-            AlertDialog.Builder(this)
-                .setTitle("Update Available (v${info.latestVersion})")
-                .setMessage(msg)
-                .setPositiveButton("Download & Install") { _, _ ->
-                    binding.tvUpdateStatus.text = "Downloading v${info.latestVersion}..."
-                    binding.btnCheckUpdates.isEnabled = false
-                    runIo {
-                        val dl = runCatching { UpdateManager.downloadApkFile(this, info.downloadUrl, token) }
-                        runUi {
-                            binding.btnCheckUpdates.isEnabled = true
-                            dl.onSuccess { file ->
-                                if (!UpdateManager.canInstallPackages(this)) {
-                                    binding.tvUpdateStatus.text = "Allow \"Install unknown apps\" permission, then tap again."
-                                    showManagedDialog {
-                                        AlertDialog.Builder(this)
-                                            .setTitle("Install Permission Required")
-                                            .setMessage("Please allow installing unknown apps for CGM Automation to install v${info.latestVersion}.")
-                                            .setPositiveButton("Open Settings") { _, _ ->
-                                                runCatching { UpdateManager.openInstallPermissionSettings(this) }
-                                            }
-                                            .setNegativeButton("Cancel", null)
-                                            .create()
-                                    }
-                                    return@onSuccess
+        val dialogBinding = DialogUpdateAvailableBinding.inflate(LayoutInflater.from(this))
+        dialogBinding.tvUpdateDialogTitle.text = "New Update Available"
+        dialogBinding.tvUpdateDialogVersions.text = "v${info.latestVersion} available (current v${info.currentVersion})"
+        dialogBinding.tvUpdateDialogSource.text = "A new version is available from ${info.source.ifBlank { "GitHub Release" }}."
+        dialogBinding.tvUpdateDialogNotes.text = info.releaseNotes
+            .trim()
+            .take(1000)
+            .ifEmpty { "Bug fixes, speed improvements, and stability updates." }
+
+        val dialogClosed = AtomicBoolean(false)
+        showManagedDialog(
+            onDismiss = {
+                dialogClosed.set(true)
+                if (isUiAlive()) {
+                    binding.btnCheckUpdates.isEnabled = true
+                }
+            }
+        ) {
+            val dlg = AlertDialog.Builder(this)
+                .setView(dialogBinding.root)
+                .setCancelable(true)
+                .create()
+
+            dialogBinding.btnUpdateClose.setOnClickListener {
+                dialogClosed.set(true)
+                dlg.dismiss()
+            }
+
+            dialogBinding.btnUpdateNow.setOnClickListener {
+                dialogBinding.btnUpdateNow.isEnabled = false
+                dialogBinding.pbUpdateDownload.visibility = View.VISIBLE
+                dialogBinding.pbUpdateDownload.isIndeterminate = true
+                dialogBinding.pbUpdateDownload.progress = 0
+                dialogBinding.tvUpdateDialogProgress.visibility = View.VISIBLE
+                dialogBinding.tvUpdateDialogProgress.setTextColor(getColor(R.color.cgm_muted))
+                dialogBinding.tvUpdateDialogProgress.text = "Downloading v${info.latestVersion}..."
+                binding.tvUpdateStatus.text = "Downloading v${info.latestVersion}..."
+                binding.btnCheckUpdates.isEnabled = false
+
+                runIo {
+                    val dl = runCatching {
+                        UpdateManager.downloadApkFile(this, info.downloadUrl, token) { pct ->
+                            runUi {
+                                if (!dialogClosed.get() && dlg.isShowing) {
+                                    dialogBinding.pbUpdateDownload.isIndeterminate = false
+                                    dialogBinding.pbUpdateDownload.progress = pct
+                                    dialogBinding.tvUpdateDialogProgress.text = "Downloading v${info.latestVersion}... $pct%"
                                 }
-                                binding.tvUpdateStatus.text = "Downloaded v${info.latestVersion}. Launching installer..."
-                                runCatching { UpdateManager.launchApkInstaller(this, file) }
-                                    .onFailure { showErrorDialog("Installer Error", it.message ?: "Unable to launch APK installer") }
-                            }.onFailure { err ->
-                                binding.tvUpdateStatus.text = "Download failed: ${err.message}"
-                                showErrorDialog("Download Failed", err.message ?: "Unable to download APK")
                             }
                         }
                     }
+                    runUi {
+                        binding.btnCheckUpdates.isEnabled = true
+                        if (dialogClosed.get() || !dlg.isShowing) return@runUi
+                        dl.onSuccess { file ->
+                            if (!UpdateManager.canInstallPackages(this)) {
+                                binding.tvUpdateStatus.text = "Allow \"Install unknown apps\" permission, then tap Update Now again."
+                                dialogClosed.set(true)
+                                dlg.dismiss()
+                                showManagedDialog {
+                                    AlertDialog.Builder(this)
+                                        .setTitle("Install Permission Required")
+                                        .setMessage("Please allow installing unknown apps for CGM Automation to install v${info.latestVersion}.")
+                                        .setPositiveButton("Open Settings") { _, _ ->
+                                            runCatching { UpdateManager.openInstallPermissionSettings(this) }
+                                        }
+                                        .setNegativeButton("Close", null)
+                                        .create()
+                                }
+                                return@onSuccess
+                            }
+                            binding.tvUpdateStatus.text = "Downloaded v${info.latestVersion}. Launching installer..."
+                            dialogClosed.set(true)
+                            dlg.dismiss()
+                            runCatching { UpdateManager.launchApkInstaller(this, file) }
+                                .onFailure { showErrorDialog("Installer Error", it.message ?: "Unable to launch APK installer") }
+                        }.onFailure { err ->
+                            dialogBinding.btnUpdateNow.isEnabled = true
+                            dialogBinding.pbUpdateDownload.visibility = View.GONE
+                            dialogBinding.tvUpdateDialogProgress.setTextColor(getColor(R.color.cgm_error))
+                            dialogBinding.tvUpdateDialogProgress.text = "Download failed: ${err.message ?: "Unable to download APK"}"
+                            binding.tvUpdateStatus.text = "Download failed: ${err.message}"
+                        }
+                    }
                 }
-                .setNegativeButton("Later", null)
-                .create()
+            }
+            dlg
         }
     }
 
@@ -1395,7 +1472,11 @@ class MainActivity : AppCompatActivity() {
         activeDialog = null
     }
 
-    private fun showManagedDialog(jsResult: JsResult? = null, builder: () -> AlertDialog) {
+    private fun showManagedDialog(
+        jsResult: JsResult? = null,
+        onDismiss: (() -> Unit)? = null,
+        builder: () -> AlertDialog
+    ) {
         if (!isUiAlive()) {
             runCatching { jsResult?.cancel() }
             return
@@ -1416,6 +1497,7 @@ class MainActivity : AppCompatActivity() {
             if (activeDialog === dlg) {
                 activeDialog = null
             }
+            onDismiss?.invoke()
         }
         runCatching { dlg.show() }.onFailure {
             if (jsResult != null) {

@@ -167,7 +167,12 @@ object UpdateManager {
         }
     }
 
-    fun downloadApkFile(context: Context, downloadUrl: String, githubToken: String): File {
+    fun downloadApkFile(
+        context: Context,
+        downloadUrl: String,
+        githubToken: String,
+        onProgress: ((percent: Int) -> Unit)? = null
+    ): File {
         val dir = File(context.cacheDir, "updates").apply { mkdirs() }
         val outFile = File(dir, "cgm-update.apk")
 
@@ -210,6 +215,7 @@ object UpdateManager {
                 }
 
                 var totalBytes = 0L
+                var lastReportedPct = -1
                 conn.inputStream.use { input ->
                     FileOutputStream(outFile).use { output ->
                         val buf = ByteArray(16_384)
@@ -221,8 +227,18 @@ object UpdateManager {
                                 throw IllegalStateException("Update download exceeded maximum allowed size (50 MB).")
                             }
                             output.write(buf, 0, n)
+                            if (onProgress != null && contentLength > 0L) {
+                                val pct = ((totalBytes * 100L) / contentLength).toInt().coerceIn(0, 100)
+                                if (pct != lastReportedPct) {
+                                    lastReportedPct = pct
+                                    onProgress(pct)
+                                }
+                            }
                         }
                     }
+                }
+                if (onProgress != null && lastReportedPct < 100) {
+                    onProgress(100)
                 }
                 if (!hasZipMagicHeader(outFile)) {
                     throw IllegalStateException("Downloaded file is not a valid APK package.")
