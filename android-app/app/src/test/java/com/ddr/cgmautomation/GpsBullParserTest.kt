@@ -6,6 +6,8 @@ import com.ddr.cgmautomation.network.Ipv4TunnelProxy
 import com.ddr.cgmautomation.network.PortalSubmitResult
 import com.ddr.cgmautomation.parser.GpsBullParser
 import com.ddr.cgmautomation.parser.RtoMapping
+import com.ddr.cgmautomation.service.BotCandidateMessage
+import com.ddr.cgmautomation.service.GpsBullBotMatcher
 import com.ddr.cgmautomation.update.UpdateManager
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -258,5 +260,65 @@ class GpsBullParserTest {
             runCatching { echoServer.close() }
             Ipv4TunnelProxy.stop()
         }
+    }
+
+    @Test
+    fun matchesGpsBullWhatsAppBusinessNotifications() {
+        assertTrue(GpsBullBotMatcher.isAllowedPackage("com.whatsapp.w4b"))
+        assertTrue(GpsBullBotMatcher.isAllowedPackage("com.whatsapp"))
+        assertTrue(!GpsBullBotMatcher.isAllowedPackage("com.telegram.messenger"))
+        assertEquals("WhatsApp Business", GpsBullBotMatcher.formatBotDisplaySource("com.whatsapp.w4b"))
+        assertEquals("WhatsApp", GpsBullBotMatcher.formatBotDisplaySource("com.whatsapp"))
+
+        assertTrue(GpsBullBotMatcher.isGpsBullSender(listOf("+91 87961 64767")))
+        assertTrue(GpsBullBotMatcher.isGpsBullSender(listOf("918796164767")))
+        assertTrue(GpsBullBotMatcher.isGpsBullSender(listOf("GPSBull AI")))
+        assertTrue(!GpsBullBotMatcher.isGpsBullSender(listOf("+91 99999 88888", "John Doe")))
+
+        assertEquals(
+            "https://wa.me/918796164767?text=864000080673168",
+            GpsBullBotMatcher.buildWhatsAppLookupUrl("864000080673168")
+        )
+        assertThrows(IllegalArgumentException::class.java) {
+            GpsBullBotMatcher.buildWhatsAppLookupUrl("12345")
+        }
+
+        // Rejects non-WhatsApp package even with valid payload
+        assertEquals(
+            null,
+            GpsBullBotMatcher.extractMatchingBlock(
+                packageName = "com.android.mms",
+                globalSenderHints = listOf("+91 8796164767"),
+                candidates = listOf(BotCandidateMessage(emptyList(), sampleAV))
+            )
+        )
+
+        // Rejects unknown sender even inside WhatsApp Business
+        assertEquals(
+            null,
+            GpsBullBotMatcher.extractMatchingBlock(
+                packageName = "com.whatsapp.w4b",
+                globalSenderHints = listOf("+91 9876543210"),
+                candidates = listOf(BotCandidateMessage(emptyList(), sampleAV))
+            )
+        )
+
+        // Captures valid reply from WhatsApp Business and prefers pending IMEI when multiple blocks appear
+        val captured = GpsBullBotMatcher.extractMatchingBlock(
+            packageName = "com.whatsapp.w4b",
+            globalSenderHints = listOf("+91 87961 64767"),
+            candidates = listOf(
+                BotCandidateMessage(emptyList(), "Please wait..."),
+                BotCandidateMessage(emptyList(), "$sampleAV\n\n$sampleVB")
+            ),
+            pendingImei = "864000082406385"
+        )
+        assertEquals("864000082406385", captured?.imei)
+        assertEquals("89914909100031161371", captured?.iccid)
+        assertEquals("WhatsApp Business", captured?.sourceLabel)
+
+        assertTrue(GpsBullBotMatcher.isDuplicateWithinWindow("a:b", 1000L, "a:b", 5000L))
+        assertTrue(!GpsBullBotMatcher.isDuplicateWithinWindow("a:b", 1000L, "a:b", 15000L))
+        assertTrue(!GpsBullBotMatcher.isDuplicateWithinWindow("a:b", 1000L, "a:c", 2000L))
     }
 }

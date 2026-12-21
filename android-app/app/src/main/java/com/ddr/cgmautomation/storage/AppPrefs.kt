@@ -147,6 +147,65 @@ class AppPrefs(context: Context) {
         prefs.edit().remove(KEY_AUDIT_LOGS).apply()
     }
 
+    @Synchronized
+    fun setPendingLookupImei(imei: String, nowMs: Long = System.currentTimeMillis()) {
+        prefs.edit()
+            .putString(KEY_PENDING_LOOKUP_IMEI, imei.trim())
+            .putLong(KEY_PENDING_LOOKUP_AT, nowMs)
+            .apply()
+    }
+
+    @Synchronized
+    fun getActivePendingLookupImei(nowMs: Long = System.currentTimeMillis()): String {
+        val imei = prefs.getString(KEY_PENDING_LOOKUP_IMEI, "").orEmpty().trim()
+        val at = prefs.getLong(KEY_PENDING_LOOKUP_AT, 0L)
+        if (imei.isEmpty() || at <= 0L || (nowMs - at) > PENDING_LOOKUP_TTL_MS) {
+            return ""
+        }
+        return imei
+    }
+
+    @Synchronized
+    fun clearPendingLookupImei() {
+        prefs.edit().remove(KEY_PENDING_LOOKUP_IMEI).remove(KEY_PENDING_LOOKUP_AT).apply()
+    }
+
+    @Synchronized
+    fun savePendingBotBlock(
+        rawBlock: String,
+        imei: String,
+        iccid: String,
+        capturedAtMs: Long,
+        sourceLabel: String = "WhatsApp Business"
+    ) {
+        prefs.edit()
+            .putString(KEY_BOT_RAW_BLOCK, rawBlock.take(50_000))
+            .putString(KEY_BOT_IMEI, imei.take(30))
+            .putString(KEY_BOT_ICCID, iccid.take(30))
+            .putString(KEY_BOT_SOURCE, sourceLabel.take(40))
+            .putLong(KEY_BOT_CAPTURED_AT, capturedAtMs)
+            .apply()
+    }
+
+    @Synchronized
+    fun consumePendingBotBlock(nowMs: Long = System.currentTimeMillis()): Triple<String, String, String>? {
+        val raw = prefs.getString(KEY_BOT_RAW_BLOCK, null)
+        val imei = prefs.getString(KEY_BOT_IMEI, "").orEmpty()
+        val source = prefs.getString(KEY_BOT_SOURCE, "WhatsApp Business").orEmpty().ifBlank { "WhatsApp Business" }
+        val at = prefs.getLong(KEY_BOT_CAPTURED_AT, 0L)
+        prefs.edit()
+            .remove(KEY_BOT_RAW_BLOCK)
+            .remove(KEY_BOT_IMEI)
+            .remove(KEY_BOT_ICCID)
+            .remove(KEY_BOT_SOURCE)
+            .remove(KEY_BOT_CAPTURED_AT)
+            .apply()
+        if (raw.isNullOrBlank() || at <= 0L || (nowMs - at) > BOT_CAPTURE_TTL_MS) {
+            return null
+        }
+        return Triple(raw, imei, source)
+    }
+
     private fun getLogsArray(): JSONArray {
         val raw = prefs.getString(KEY_AUDIT_LOGS, "[]") ?: "[]"
         return runCatching { JSONArray(raw) }.getOrElse { JSONArray() }
@@ -159,5 +218,14 @@ class AppPrefs(context: Context) {
         private const val KEY_TOKEN_ENC = "github_token_enc"
         private const val KEY_TOKEN_LEGACY = "github_token"
         private const val KEY_AUDIT_LOGS = "audit_logs"
+        private const val KEY_PENDING_LOOKUP_IMEI = "pending_lookup_imei"
+        private const val KEY_PENDING_LOOKUP_AT = "pending_lookup_at"
+        private const val KEY_BOT_RAW_BLOCK = "bot_raw_block"
+        private const val KEY_BOT_IMEI = "bot_imei"
+        private const val KEY_BOT_ICCID = "bot_iccid"
+        private const val KEY_BOT_SOURCE = "bot_source"
+        private const val KEY_BOT_CAPTURED_AT = "bot_captured_at"
+        private const val PENDING_LOOKUP_TTL_MS = 5L * 60L * 1000L
+        private const val BOT_CAPTURE_TTL_MS = 10L * 60L * 1000L
     }
 }

@@ -15,6 +15,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.LayoutInflater
@@ -60,6 +61,10 @@ import com.ddr.cgmautomation.network.Ipv4TunnelProxy
 import com.ddr.cgmautomation.network.PortalSubmitResult
 import com.ddr.cgmautomation.parser.GpsBullParser
 import com.ddr.cgmautomation.parser.RtoMapping
+import com.ddr.cgmautomation.service.CapturedBotBlock
+import com.ddr.cgmautomation.service.GpsBullBotBridge
+import com.ddr.cgmautomation.service.GpsBullBotMatcher
+import com.ddr.cgmautomation.service.GpsBullNotificationListener
 import com.ddr.cgmautomation.storage.AppPrefs
 import com.ddr.cgmautomation.update.UpdateInfo
 import com.ddr.cgmautomation.update.UpdateManager
@@ -168,6 +173,12 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        GpsBullBotBridge.isActivityVisible = true
+        GpsBullBotBridge.setListener { block ->
+            runUi { applyCapturedBotBlock(block) }
+        }
+        refreshBotCaptureStatus()
+        consumePendingBotBlockIfAny()
         activeWebView?.let { wv ->
             runCatching {
                 wv.onResume()
@@ -177,6 +188,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        GpsBullBotBridge.isActivityVisible = false
+        GpsBullBotBridge.setListener(null)
         runCatching {
             activeWebView?.onPause()
             CookieManager.getInstance().flush()
@@ -494,8 +507,20 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnClear.setOnClickListener {
+            binding.etLookupImei.setText("")
+            binding.etLookupImei.error = null
             binding.etGpsBullInput.setText("")
             binding.etVehicleRegMain.setText("")
+            prefs.clearPendingLookupImei()
+            refreshBotCaptureStatus()
+        }
+
+        binding.btnFetchGpsBull.setOnClickListener {
+            launchGpsBullBotLookup()
+        }
+
+        binding.btnEnableBotCapture.setOnClickListener {
+            openNotificationListenerSettings()
         }
 
         val refreshInputPreview = {
@@ -1204,8 +1229,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun getAppVersionName(): String {
         return runCatching {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.5.0"
-        }.getOrDefault("2.5.0")
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.6.0"
+        }.getOrDefault("2.6.0")
     }
 
     private fun checkForUpdatesAutomatically() {
@@ -1519,6 +1544,102 @@ class MainActivity : AppCompatActivity() {
         }.onFailure {
             showErrorDialog("Open Link Failed", "No browser app found to open:\n$url")
         }
+    }
+
+    private fun launchGpsBullBotLookup() {
+        val rawImei = binding.etLookupImei.text?.toString().orEmpty().trim()
+        if (!GpsBullParser.isValidImei(rawImei)) {
+            binding.etLookupImei.error = "Enter valid IMEI (7-22 digits)"
+            binding.etLookupImei.requestFocus()
+            return
+        }
+        binding.etLookupImei.error = null
+        val url = runCatching { GpsBullBotMatcher.buildWhatsAppLookupUrl(rawImei) }.getOrElse { err ->
+            binding.etLookupImei.error = err.message ?: "Invalid IMEI"
+            return
+        }
+
+        prefs.setPendingLookupImei(rawImei)
+        val enabled = GpsBullNotificationListener.isAccessEnabled(this)
+        binding.tvBotCaptureStatus.setTextColor(getColor(if (enabled) R.color.cgm_primary else R.color.cgm_warning))
+        binding.tvBotCaptureStatus.text = if (enabled) {
+            "Waiting for WhatsApp Business reply ($rawImei)..."
+        } else {
+            "Opened WhatsApp Business — tap Enable for auto-capture."
+        }
+        if (!enabled) {
+            Toast.makeText(this, "Tip: Enable Notification Access for auto-capture", Toast.LENGTH_LONG).show()
+        }
+
+        val uri = Uri.parse(url)
+        val openedBiz = runCatching {
+            startActivity(Intent(Intent.ACTION_VIEW, uri).setPackage(GpsBullBotMatcher.WHATSAPP_BUSINESS_PACKAGE))
+        }.isSuccess
+        if (openedBiz) return
+
+        val openedStd = runCatching {
+            startActivity(Intent(Intent.ACTION_VIEW, uri).setPackage(GpsBullBotMatcher.WHATSAPP_STANDARD_PACKAGE))
+        }.isSuccess
+        if (openedStd) return
+
+        openExternalUrl(url)
+    }
+
+    private fun openNotificationListenerSettings() {
+        val opened = runCatching {
+            startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+        }.isSuccess
+        if (!opened) {
+            runCatching { startActivity(Intent(Settings.ACTION_SETTINGS)) }
+        }
+    }
+
+    private fun refreshBotCaptureStatus() {
+        val enabled = GpsBullNotificationListener.isAccessEnabled(this)
+        val waitingImei = prefs.getActivePendingLookupImei()
+        binding.btnEnableBotCapture.text = if (enabled) "Settings" else "Enable"
+        if (!enabled) {
+            binding.tvBotCaptureStatus.setTextColor(getColor(R.color.cgm_warning))
+            binding.tvBotCaptureStatus.text = "WhatsApp Business auto-capture: Off — tap Enable"
+        } else if (waitingImei.isNotEmpty()) {
+            binding.tvBotCaptureStatus.setTextColor(getColor(R.color.cgm_primary))
+            binding.tvBotCaptureStatus.text = "Waiting for WhatsApp Business reply ($waitingImei)..."
+        } else {
+            binding.tvBotCaptureStatus.setTextColor(getColor(R.color.cgm_success))
+            binding.tvBotCaptureStatus.text = "Auto-capture ready (WhatsApp Business • +91 8796164767)"
+        }
+    }
+
+    private fun consumePendingBotBlockIfAny() {
+        val pending = prefs.consumePendingBotBlock() ?: return
+        val (rawBlock, imei, sourceLabel) = pending
+        applyCapturedBotBlock(
+            CapturedBotBlock(
+                rawBlock = rawBlock,
+                imei = imei,
+                iccid = "",
+                capturedAtMs = System.currentTimeMillis(),
+                sourceLabel = sourceLabel
+            )
+        )
+    }
+
+    private fun applyCapturedBotBlock(block: CapturedBotBlock) {
+        if (!isUiAlive()) return
+        // Ensure we don't re-consume the same persisted block if the listener fired while visible.
+        prefs.consumePendingBotBlock()
+        binding.etGpsBullInput.setText(block.rawBlock)
+        if (binding.etLookupImei.text?.toString().orEmpty().trim() != block.imei) {
+            binding.etLookupImei.setText(block.imei)
+        }
+        binding.tvBotCaptureStatus.setTextColor(getColor(R.color.cgm_success))
+        binding.tvBotCaptureStatus.text = "Auto-captured IMEI ${block.imei} from ${block.sourceLabel}!"
+        setLastStatus("Captured GPSBull details for IMEI ${block.imei}. Ready to submit!")
+        refreshAuditLogs()
+        if (binding.bottomNav.selectedItemId != R.id.nav_automation) {
+            binding.bottomNav.selectedItemId = R.id.nav_automation
+        }
+        Toast.makeText(this, "Captured GPSBull details for IMEI ${block.imei}!", Toast.LENGTH_SHORT).show()
     }
 
     private fun showErrorDialog(title: String, message: String) {
