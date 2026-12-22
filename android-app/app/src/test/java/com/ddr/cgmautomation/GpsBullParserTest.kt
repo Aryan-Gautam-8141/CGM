@@ -98,12 +98,9 @@ class GpsBullParserTest {
 
         for (partial in listOf("", "G", "GJ", "GJ1", "GJ16")) {
             val res = runCatching { GpsBullParser.normalizeVehicleReg(partial) }
-            if (partial == "GJ16") {
-                assertTrue(res.isSuccess)
-            } else {
-                assertTrue(res.isFailure)
-            }
+            assertTrue("Expected incomplete plate '$partial' to be rejected", res.isFailure)
         }
+        assertEquals("GJ1A1", GpsBullParser.normalizeVehicleReg("GJ1A1"))
     }
 
     @Test
@@ -351,5 +348,89 @@ class GpsBullParserTest {
         assertFalse(CgmPortalClient.classifySessionExpired(503, "", "<html>Service Unavailable</html>", ajax = true))
         assertFalse(CgmPortalClient.classifySessionExpired(200, "", "<div>Transient server message</div>", ajax = true))
         assertFalse(CgmPortalClient.classifySessionExpired(200, "", """{"Data":["1"],"Errors":null}""", ajax = true))
+    }
+
+    @Test
+    fun enforcesSecurityHardeningAndParserEdgeCases() {
+        // Duplicate Billing Network symbols rejected
+        val dup = sampleAV.replace("Billing Network: A+V", "Billing Network: A+A")
+        assertThrows(IllegalArgumentException::class.java) { GpsBullParser.parseDeviceBlock(dup) }
+
+        // Invisible Unicode chars + NBSP sanitized
+        val invisible = "\u200B\uFEFF" + sampleAV.replace("IMEI: ", "IMEI:\u00A0")
+        assertEquals("864000080673168", GpsBullParser.parseDevices(invisible).first().imei)
+
+        // Repeated IMEI blocks split even without *Details* / UID headers
+        val bareBlocks = """
+            IMEI: 864000080673168
+            ICCID: 89914909100031449990
+            Phone 1: 5754343438897
+            Phone 3: 5755171161488
+            Billing Network: A+V
+            IMEI: 864000082406385
+            ICCID: 89914909100031161371
+            Phone 2: 5752172571018
+            Phone 3: 5755171136126
+            Billing Network: V+B
+        """.trimIndent()
+        assertEquals(2, GpsBullParser.parseDevices(bareBlocks).size)
+
+        // Oversized input rejected
+        assertThrows(IllegalArgumentException::class.java) { GpsBullParser.parseDevices("A".repeat(50_001)) }
+
+        // IPv6 ULA and IPv4-mapped private/loopback/CGNAT blocked by proxy
+        assertFalse(Ipv4TunnelProxy.isAllowedUpstream(java.net.InetAddress.getByName("fd00::1"), 443, null))
+        assertFalse(Ipv4TunnelProxy.isAllowedUpstream(java.net.InetAddress.getByName("fc00::1"), 443, null))
+        assertFalse(
+            Ipv4TunnelProxy.isAllowedUpstream(
+                java.net.InetAddress.getByAddress(
+                    byteArrayOf(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF.toByte(), 0xFF.toByte(), 127, 0, 0, 1)
+                ),
+                443,
+                null
+            )
+        )
+        assertFalse(
+            Ipv4TunnelProxy.isAllowedUpstream(
+                java.net.InetAddress.getByAddress(
+                    byteArrayOf(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF.toByte(), 0xFF.toByte(), 100, 64, 0, 1)
+                ),
+                443,
+                null
+            )
+        )
+        assertFalse(Ipv4TunnelProxy.isAllowedUpstream(java.net.InetAddress.getByName("10.0.0.5"), 443, null))
+        assertFalse(Ipv4TunnelProxy.isAllowedUpstream(java.net.InetAddress.getByName("172.16.1.1"), 443, null))
+
+        // Portal URL and Update URL userInfo / backslash hardening
+        assertFalse(CgmPortalClient.isAllowedPortalUrl("https://user:pass@vtmscgm.gujarat.gov.in/"))
+        assertFalse(UpdateManager.isTrustedDownloadUrl("https://user:pass@github.com/a.apk"))
+        assertFalse(UpdateManager.isTrustedDownloadUrl("https://github.com/a\\b.apk"))
+        assertTrue(UpdateManager.compareVersions("V2.8.0", "2.7.0") > 0)
+
+        // Strict WhatsApp sender matching + no group title spoofing
+        assertFalse(GpsBullBotMatcher.isGpsBullSender(listOf("+91 9987961647670")))
+        assertEquals(
+            null,
+            GpsBullBotMatcher.extractMatchingBlock(
+                packageName = "com.whatsapp.w4b",
+                globalSenderHints = listOf("GPSBull Dealers Group"),
+                candidates = listOf(BotCandidateMessage(listOf("John Doe"), sampleAV))
+            )
+        )
+
+        // WebView same-origin helpers
+        assertTrue(CgmPortalClient.isLoginRedirectUrl("/"))
+        assertTrue(CgmPortalClient.isLoginRedirectUrl("https://vtmscgm.gujarat.gov.in/Account/Login?ReturnUrl=%2F"))
+        assertFalse(CgmPortalClient.isLoginRedirectUrl("https://vtmscgm.gujarat.gov.in/VehicleMaster/ViewVehicleMasterList"))
+        val okList = CgmPortalClient.parseUnassignedDevicesJson(200, """[{"Text":"864000080673168","Value":"42"}]""")
+        assertTrue(okList.ok)
+        assertEquals("42", okList.imeiToDeviceSrNo["864000080673168"])
+        assertFalse(CgmPortalClient.parseUnassignedDevicesJson(200, "<html>error</html>").ok)
+
+        // Depot HTML parsing beyond old 25k char limit
+        val padding = " ".repeat(30_000)
+        val bigDepotHtml = """<script>jQuery("#DepotId").kendoDropDownList({"dataSource":[$padding{"Text":"BHARUCH","Value":"135"}]})</script>"""
+        assertEquals("135" to "BHARUCH", CgmPortalClient.extractDepotMapFromHtml(bigDepotHtml)["EXACT:BHARUCH"])
     }
 }

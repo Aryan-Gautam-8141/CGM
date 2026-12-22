@@ -163,15 +163,219 @@ class MainActivity : AppCompatActivity() {
         handler.postDelayed({ checkForUpdatesAutomatically() }, 1500L)
     }
 
+    private val fetchSeq = AtomicInteger(1)
+    private data class WebFetchRes(
+        val available: Boolean,
+        val status: Int = 0,
+        val finalUrl: String = "",
+        val redirected: Boolean = false,
+        val body: String = "",
+        val error: String = ""
+    ) {
+        val sessionExpired: Boolean
+            get() = (redirected && CgmPortalClient.isLoginRedirectUrl(finalUrl)) ||
+                CgmPortalClient.classifySessionExpired(status, if (redirected) finalUrl else "", body, ajax = true)
+    }
+
+    private fun webViewSameOriginFetch(
+        path: String,
+        method: String,
+        body: String?,
+        ajax: Boolean,
+        timeoutMs: Long = 26_000L
+    ): WebFetchRes {
+        val ready = java.util.concurrent.CountDownLatch(1)
+        var targetWv: WebView? = null
+        var onPortalOrigin = false
+        handler.post {
+            val wv = activeWebView
+            val url = runCatching { wv?.url }.getOrNull().orEmpty()
+            if (isUiAlive() && wv != null && CgmPortalClient.isAllowedPortalUrl(url)) {
+                targetWv = wv
+                onPortalOrigin = true
+            }
+            ready.countDown()
+        }
+        ready.await(2, TimeUnit.SECONDS)
+        val wv = targetWv ?: return WebFetchRes(available = false)
+        if (!onPortalOrigin) return WebFetchRes(available = false)
+
+        val reqId = "f_${fetchSeq.getAndIncrement()}"
+        val startJs = PortalScripts.startSameOriginFetchJs(reqId, path, method, body, ajax)
+        val started = java.util.concurrent.CountDownLatch(1)
+        var evalOk = false
+        handler.post {
+            if (isUiAlive() && activeWebView === wv) {
+                runCatching {
+                    wv.evaluateJavascript(startJs, null)
+                    evalOk = true
+                }
+            }
+            started.countDown()
+        }
+        started.await(2, TimeUnit.SECONDS)
+        if (!evalOk) return WebFetchRes(available = false)
+
+        val readJs = PortalScripts.readAndClearFetchResultJs(reqId)
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline && !isActivityClosing) {
+            Thread.sleep(60L)
+            val pollLatch = java.util.concurrent.CountDownLatch(1)
+            var rawResult: String? = null
+            handler.post {
+                if (!isUiAlive() || activeWebView !== wv) {
+                    pollLatch.countDown()
+                    return@post
+                }
+                runCatching {
+                    wv.evaluateJavascript(readJs) { raw ->
+                        rawResult = raw
+                        pollLatch.countDown()
+                    }
+                }.onFailure {
+                    pollLatch.countDown()
+                }
+            }
+            pollLatch.await(3, TimeUnit.SECONDS)
+            val raw = rawResult
+            if (!raw.isNullOrBlank() && raw != "null") {
+                val json = parseJsJsonResult(raw)
+                if (json.optBoolean("done", false)) {
+                    runCatching { CookieManager.getInstance().flush() }
+                    return WebFetchRes(
+                        available = true,
+                        status = json.optInt("status", 0),
+                        finalUrl = json.optString("url", ""),
+                        redirected = json.optBoolean("redirected", false),
+                        body = json.optString("body", ""),
+                        error = json.optString("error", "")
+                    )
+                }
+            }
+        }
+        return WebFetchRes(available = true, status = 0, error = "WebView portal request timed out.")
+    }
+
+    private fun fetchUnassignedDevicesUnified(): com.ddr.cgmautomation.network.UnassignedDevicesResult {
+        val wvRes = webViewSameOriginFetch("/VehicleMaster/GetDeviceIdList", "GET", null, ajax = true)
+        if (wvRes.available && wvRes.status > 0) {
+            if (!wvRes.sessionExpired) {
+                return CgmPortalClient.parseUnassignedDevicesJson(wvRes.status, wvRes.body)
+            }
+            // Retry once after warming up /VehicleMaster/ViewVehicleMasterList inside WebView.
+            val warm = webViewSameOriginFetch("/VehicleMaster/ViewVehicleMasterList", "GET", null, ajax = false)
+            if (warm.available && warm.status in 200..299 && !warm.sessionExpired) {
+                val retry = webViewSameOriginFetch("/VehicleMaster/GetDeviceIdList", "GET", null, ajax = true)
+                if (retry.available && retry.status > 0 && !retry.sessionExpired) {
+                    return CgmPortalClient.parseUnassignedDevicesJson(retry.status, retry.body)
+                }
+            }
+            val fallback = CgmPortalClient.fetchUnassignedDevices(webUserAgent, retryWithWarmup = false)
+            if (fallback.ok) return fallback
+            return com.ddr.cgmautomation.network.UnassignedDevicesResult(
+                ok = false,
+                sessionExpired = true,
+                error = "WebView HTTP ${wvRes.status} -> ${wvRes.finalUrl.ifBlank { "login" }} | HTTP fallback: ${fallback.error}"
+            )
+        }
+        val httpRes = CgmPortalClient.fetchUnassignedDevices(webUserAgent)
+        if (httpRes.sessionExpired && wvRes.available) {
+            // Confirm before forcing login if WebView timed out earlier.
+            return httpRes
+        }
+        return httpRes
+    }
+
+    private fun ensureDepotMapUnified(): com.ddr.cgmautomation.network.DepotMapResult {
+        CgmPortalClient.getCachedDepotMapOrNull()?.let {
+            return com.ddr.cgmautomation.network.DepotMapResult(ok = true, depotMap = it)
+        }
+        val wvRes = webViewSameOriginFetch("/VehicleMaster/ViewVehicleMasterList", "GET", null, ajax = false)
+        if (wvRes.available && wvRes.status > 0) {
+            if (wvRes.sessionExpired) {
+                return com.ddr.cgmautomation.network.DepotMapResult(
+                    ok = false,
+                    sessionExpired = true,
+                    error = "WebView HTTP ${wvRes.status} -> ${wvRes.finalUrl.ifBlank { "login" }}"
+                )
+            }
+            if (wvRes.status in 200..299) {
+                return CgmPortalClient.parseDepotMapFromResponse(wvRes.body)
+            }
+        }
+        return CgmPortalClient.ensureDepotMap(webUserAgent)
+    }
+
+    private fun submitDeviceUnified(device: DeviceEntry): PortalSubmitResult {
+        val payload = CgmPortalClient.buildDeviceFormEncoded(device)
+        val wvRes = webViewSameOriginFetch("/DeviceMaster/AddData", "POST", payload, ajax = true)
+        if (wvRes.available) {
+            if (wvRes.status == 0) {
+                // Do not auto-retry POST after timeout/error to avoid duplicate creation.
+                return PortalSubmitResult(
+                    PortalSubmitResult.Status.ERROR,
+                    message = wvRes.error.ifBlank { "Network error adding device (please verify list before retrying)." }
+                )
+            }
+            if (wvRes.sessionExpired) {
+                return PortalSubmitResult(
+                    PortalSubmitResult.Status.SESSION_EXPIRED,
+                    message = "WebView HTTP ${wvRes.status} -> ${wvRes.finalUrl.ifBlank { "login" }}"
+                )
+            }
+            if (wvRes.status !in 200..299) {
+                return PortalSubmitResult(
+                    PortalSubmitResult.Status.ERROR,
+                    message = "HTTP ${wvRes.status} while adding device."
+                )
+            }
+            return CgmPortalClient.parseDeviceResponse(wvRes.body)
+        }
+        return CgmPortalClient.submitDevice(device, webUserAgent)
+    }
+
+    private fun submitVehicleUnified(
+        vehicle: VehicleEntry,
+        deviceSrNoVal: String,
+        depotId: String
+    ): PortalSubmitResult {
+        val payload = CgmPortalClient.buildVehicleFormEncoded(vehicle, deviceSrNoVal, depotId)
+        val wvRes = webViewSameOriginFetch("/VehicleMaster/AddData", "POST", payload, ajax = true)
+        if (wvRes.available) {
+            if (wvRes.status == 0) {
+                return PortalSubmitResult(
+                    PortalSubmitResult.Status.ERROR,
+                    message = wvRes.error.ifBlank { "Network error adding vehicle (please verify list before retrying)." }
+                )
+            }
+            if (wvRes.sessionExpired) {
+                return PortalSubmitResult(
+                    PortalSubmitResult.Status.SESSION_EXPIRED,
+                    message = "WebView HTTP ${wvRes.status} -> ${wvRes.finalUrl.ifBlank { "login" }}"
+                )
+            }
+            if (wvRes.status !in 200..299) {
+                return PortalSubmitResult(
+                    PortalSubmitResult.Status.ERROR,
+                    message = "HTTP ${wvRes.status} while adding vehicle."
+                )
+            }
+            return CgmPortalClient.parseVehicleResponse(wvRes.body)
+        }
+        return CgmPortalClient.submitVehicle(vehicle, deviceSrNoVal, depotId, webUserAgent)
+    }
+
     private fun startKeepAliveScheduler() {
         // Keeps the portal's sliding idle session alive even while switching to WhatsApp Business
         // (until the user logs out or closes the app). Server-side hard limits still apply.
         keepAliveScheduler.scheduleWithFixedDelay(
             {
-                if (isActivityClosing || !isPortalLoggedIn || activeBatchRunning || keepAliveInFlight) {
-                    return@scheduleWithFixedDelay
+                runCatching {
+                    if (isActivityClosing || !isPortalLoggedIn || activeBatchRunning || keepAliveInFlight) {
+                        return@runCatching
+                    }
+                    triggerKeepAlivePing(quiet = true)
                 }
-                triggerKeepAlivePing(quiet = true)
             },
             KEEP_ALIVE_INTERVAL_MS,
             KEEP_ALIVE_INTERVAL_MS,
@@ -523,7 +727,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnVehiclePaste.setOnClickListener {
-            val clipText = readClipboardText().trim()
+            val clipText = readClipboardText().take(64).trim()
             if (clipText.isBlank()) {
                 Toast.makeText(this, "Clipboard is empty", Toast.LENGTH_SHORT).show()
             } else {
@@ -763,23 +967,32 @@ class MainActivity : AppCompatActivity() {
             }
         }
         pendingDevices = list
+        pendingResumeKind = PendingResumeKind.NONE
         activeBatchRunning = true
         setLastStatus("Checking portal session...")
         setActionButtonsEnabled(false)
 
         runIo {
-            val sessionCheck = CgmPortalClient.fetchUnassignedDevices(webUserAgent)
+            val sessionCheck = fetchUnassignedDevicesUnified()
             runUi {
                 setActionButtonsEnabled(true)
-                if (sessionCheck.sessionExpired) {
-                    prefs.appendLog("SESSION", "Precheck", "EXPIRED", sessionCheck.error)
-                    refreshAuditLogs()
-                    updateSessionBadge(false)
-                    promptLoginAndResume(PendingResumeKind.DEVICE_QUEUE)
-                } else {
-                    lastKeepAliveOkMs = System.currentTimeMillis()
-                    updateSessionBadge(true)
-                    processNextDevice()
+                when {
+                    sessionCheck.sessionExpired -> {
+                        prefs.appendLog("SESSION", "Precheck", "EXPIRED", sessionCheck.error)
+                        refreshAuditLogs()
+                        updateSessionBadge(false)
+                        promptLoginAndResume(PendingResumeKind.DEVICE_QUEUE)
+                    }
+                    !sessionCheck.ok -> {
+                        activeBatchRunning = false
+                        setLastStatus("Portal check failed: ${sessionCheck.error}")
+                        showErrorDialog("Portal Connection Error", sessionCheck.error)
+                    }
+                    else -> {
+                        lastKeepAliveOkMs = System.currentTimeMillis()
+                        updateSessionBadge(true)
+                        processNextDevice()
+                    }
                 }
             }
         }
@@ -804,23 +1017,31 @@ class MainActivity : AppCompatActivity() {
         pendingResumeKind = PendingResumeKind.NONE
 
         runIo {
-            val sessionCheck = CgmPortalClient.fetchUnassignedDevices(webUserAgent)
+            val sessionCheck = fetchUnassignedDevicesUnified()
             runUi {
-                if (sessionCheck.sessionExpired) {
-                    pendingResumeKind = kind
-                    prefs.appendLog("SESSION", "Resume", "EXPIRED", sessionCheck.error)
-                    refreshAuditLogs()
-                    updateSessionBadge(false)
-                    return@runUi
-                }
-                lastKeepAliveOkMs = System.currentTimeMillis()
-                updateSessionBadge(true)
-                binding.bottomNav.selectedItemId = R.id.nav_automation
-                when (kind) {
-                    PendingResumeKind.DEVICE_QUEUE -> processNextDevice()
-                    PendingResumeKind.VEHICLE_PREFLIGHT ->
-                        runVehiclePreflight(pendingVehicleOnlyImei, pendingVehicleOnlyReg)
-                    PendingResumeKind.NONE -> Unit
+                when {
+                    sessionCheck.sessionExpired -> {
+                        pendingResumeKind = kind
+                        prefs.appendLog("SESSION", "Resume", "EXPIRED", sessionCheck.error)
+                        refreshAuditLogs()
+                        updateSessionBadge(false)
+                    }
+                    !sessionCheck.ok -> {
+                        activeBatchRunning = false
+                        setLastStatus("Portal check failed: ${sessionCheck.error}")
+                        showErrorDialog("Portal Connection Error", sessionCheck.error)
+                    }
+                    else -> {
+                        lastKeepAliveOkMs = System.currentTimeMillis()
+                        updateSessionBadge(true)
+                        binding.bottomNav.selectedItemId = R.id.nav_automation
+                        when (kind) {
+                            PendingResumeKind.DEVICE_QUEUE -> processNextDevice()
+                            PendingResumeKind.VEHICLE_PREFLIGHT ->
+                                runVehiclePreflight(pendingVehicleOnlyImei, pendingVehicleOnlyReg)
+                            PendingResumeKind.NONE -> Unit
+                        }
+                    }
                 }
             }
         }
@@ -883,7 +1104,7 @@ class MainActivity : AppCompatActivity() {
         setLastStatus("Submitting Device ${dev.imei}...")
 
         runIo {
-            val res = CgmPortalClient.submitDevice(dev, webUserAgent)
+            val res = submitDeviceUnified(dev)
             runUi {
                 setActionButtonsEnabled(true)
                 when (res.status) {
@@ -950,7 +1171,7 @@ class MainActivity : AppCompatActivity() {
         setLastStatus("Checking IMEI $cleanImei availability in Vehicle Master...")
 
         runIo {
-            val devListRes = CgmPortalClient.fetchUnassignedDevices(webUserAgent)
+            val devListRes = fetchUnassignedDevicesUnified()
             if (devListRes.sessionExpired) {
                 runUi {
                     setActionButtonsEnabled(true)
@@ -986,7 +1207,7 @@ class MainActivity : AppCompatActivity() {
                 return@runIo
             }
 
-            val depotRes = CgmPortalClient.ensureDepotMap(webUserAgent)
+            val depotRes = ensureDepotMapUnified()
             if (depotRes.sessionExpired) {
                 runUi {
                     setActionButtonsEnabled(true)
@@ -1087,7 +1308,11 @@ class MainActivity : AppCompatActivity() {
                 .setNegativeButton("Skip Vehicle") { _, _ ->
                     prefs.appendLog("VEHICLE", "${entry.vehicleReg} (${entry.imei})", "SKIPPED", "Skipped by user")
                     refreshAuditLogs()
-                    processNextDevice()
+                    if (activeBatchRunning) {
+                        processNextDevice()
+                    } else {
+                        setLastStatus("Vehicle skipped.")
+                    }
                 }
                 .create()
         }
@@ -1103,7 +1328,7 @@ class MainActivity : AppCompatActivity() {
         setLastStatus("Submitting Vehicle ${entry.vehicleReg} ($depotDisplay)...")
 
         runIo {
-            val res = CgmPortalClient.submitVehicle(entry, deviceSrNoVal, depotId, webUserAgent)
+            val res = submitVehicleUnified(entry, deviceSrNoVal, depotId)
             runUi {
                 setActionButtonsEnabled(true)
                 when (res.status) {
@@ -1242,7 +1467,11 @@ class MainActivity : AppCompatActivity() {
         keepAliveInFlight = true
         val scheduled = runIo {
             try {
-                val res = CgmPortalClient.pingKeepAlive(webUserAgent)
+                var res = CgmPortalClient.pingKeepAlive(webUserAgent)
+                if (res.sessionExpired) {
+                    // Cross-check inside WebView's own cookie/TLS stack before marking logged out.
+                    res = fetchUnassignedDevicesUnified()
+                }
                 if (res.ok) {
                     lastKeepAliveOkMs = System.currentTimeMillis()
                 }
@@ -1324,8 +1553,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun getAppVersionName(): String {
         return runCatching {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.7.0"
-        }.getOrDefault("2.7.0")
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.8.0"
+        }.getOrDefault("2.8.0")
     }
 
     private fun checkForUpdatesAutomatically() {
@@ -1428,9 +1657,10 @@ class MainActivity : AppCompatActivity() {
                 binding.tvUpdateStatus.text = "Downloading v${info.latestVersion}..."
                 binding.btnCheckUpdates.isEnabled = false
 
+                val appCtx = applicationContext
                 runIo {
                     val dl = runCatching {
-                        UpdateManager.downloadApkFile(this, info.downloadUrl, token) { pct ->
+                        UpdateManager.downloadApkFile(appCtx, info.downloadUrl, token) { pct ->
                             runUi {
                                 if (!dialogClosed.get() && dlg.isShowing) {
                                     dialogBinding.pbUpdateDownload.isIndeterminate = false
@@ -1444,7 +1674,7 @@ class MainActivity : AppCompatActivity() {
                         binding.btnCheckUpdates.isEnabled = true
                         if (dialogClosed.get() || !dlg.isShowing) return@runUi
                         dl.onSuccess { file ->
-                            if (!UpdateManager.canInstallPackages(this)) {
+                            if (!UpdateManager.canInstallPackages(appCtx)) {
                                 binding.tvUpdateStatus.text = "Allow \"Install unknown apps\" permission, then tap Update Now again."
                                 dialogClosed.set(true)
                                 dlg.dismiss()
@@ -1453,7 +1683,7 @@ class MainActivity : AppCompatActivity() {
                                         .setTitle("Install Permission Required")
                                         .setMessage("Please allow installing unknown apps for CGM Automation to install v${info.latestVersion}.")
                                         .setPositiveButton("Open Settings") { _, _ ->
-                                            runCatching { UpdateManager.openInstallPermissionSettings(this) }
+                                            runCatching { UpdateManager.openInstallPermissionSettings(appCtx) }
                                         }
                                         .setNegativeButton("Close", null)
                                         .create()
@@ -1463,7 +1693,7 @@ class MainActivity : AppCompatActivity() {
                             binding.tvUpdateStatus.text = "Downloaded v${info.latestVersion}. Launching installer..."
                             dialogClosed.set(true)
                             dlg.dismiss()
-                            runCatching { UpdateManager.launchApkInstaller(this, file) }
+                            runCatching { UpdateManager.launchApkInstaller(appCtx, file) }
                                 .onFailure { showErrorDialog("Installer Error", it.message ?: "Unable to launch APK installer") }
                         }.onFailure { err ->
                             dialogBinding.btnUpdateNow.isEnabled = true
@@ -1749,6 +1979,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun enableIpv4ProxyAndReload(targetUrl: String) {
         if (ipv4RelayApplied || !isUiAlive()) return
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+            updateBrowserStatus("IPv4 proxy override not supported by this WebView.")
+            return
+        }
+        val safeTarget = if (CgmPortalClient.isAllowedPortalUrl(targetUrl)) targetUrl else PortalScripts.BASE_URL
         ipv4RelayApplied = true
         updateBrowserStatus("Switching WebView to direct IPv4 tunnel...")
 
@@ -1760,16 +1995,21 @@ class MainActivity : AppCompatActivity() {
                     .addBypassRule("<local>")
                     .build()
                 runUi {
+                    if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+                        ipv4RelayApplied = false
+                        return@runUi
+                    }
                     ProxyController.getInstance().setProxyOverride(
                         cfg,
                         ContextCompat.getMainExecutor(this)
                     ) {
                         if (!isUiAlive()) return@setProxyOverride
                         lastMainFrameError = ""
-                        activeWebView?.loadUrl(targetUrl)
+                        activeWebView?.loadUrl(safeTarget)
                     }
                 }
             }.onFailure { err ->
+                ipv4RelayApplied = false
                 runUi {
                     updateBrowserStatus("IPv4 tunnel setup failed: ${err.message}")
                 }

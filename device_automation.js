@@ -39,7 +39,10 @@ function parseArgs(argv) {
       args.autoSubmit = true;
     } else if (arg === "--paste") {
       args.paste = true;
-    } else if (arg === "--file" && argv[i + 1]) {
+    } else if (arg === "--file") {
+      if (!argv[i + 1]) {
+        throw new Error("Missing file path after --file.");
+      }
       args.file = path.resolve(argv[++i]);
     } else if (arg === "--help" || arg === "-h") {
       console.log(`Usage:
@@ -52,6 +55,8 @@ Options:
   --help, -h      Show this help message
 `);
       process.exit(0);
+    } else {
+      throw new Error(`Unknown option: ${arg}`);
     }
   }
   return args;
@@ -148,8 +153,14 @@ async function main() {
           }
         }
       } catch (err) {
-        console.error(`  [ERROR] ${device.imei}: ${err.message}`);
-        logDeviceCsv(device, "ERROR", err.message);
+        const msg = err.message || "";
+        if (err.code === "ALREADY_EXISTS" || /device already exists/i.test(msg)) {
+          console.warn(`  [ALREADY EXISTS] ${device.imei}: ${msg}`);
+          logDeviceCsv(device, "ALREADY_EXISTS", msg);
+        } else {
+          console.error(`  [ERROR] ${device.imei}: ${msg}`);
+          logDeviceCsv(device, "ERROR", msg);
+        }
         await cancelOpenModal(page);
       }
     }

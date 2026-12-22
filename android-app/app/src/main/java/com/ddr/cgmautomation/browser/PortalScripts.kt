@@ -22,15 +22,88 @@ object PortalScripts {
         })();
     """.trimIndent()
 
-    fun keepSessionAliveJs(): String = """
-        (function() {
-            try {
-                if (!document.querySelector('#txtCaptcha, #CaptchaInputText, #btnlogin')) {
-                    fetch('/VehicleMaster/GetDeviceIdList', { method: 'GET', credentials: 'same-origin', cache: 'no-store' }).catch(function(){});
-                }
-            } catch (e) {}
-        })();
-    """.trimIndent()
+    /**
+     * Executes a same-origin fetch() inside the logged-in WebView so Chromium's exact cookies,
+     * TLS/HTTP2 fingerprint, Sec-Fetch-* headers, and session affinity are preserved seamlessly.
+     * Results are stored on window.__cgmFetchResults[reqId] and polled by MainActivity.
+     */
+    fun startSameOriginFetchJs(
+        reqId: String,
+        url: String,
+        method: String,
+        body: String?,
+        ajax: Boolean
+    ): String {
+        val cfg = JSONObject().apply {
+            put("reqId", reqId)
+            put("url", url)
+            put("method", method)
+            if (body != null) put("body", body) else put("body", JSONObject.NULL)
+            put("ajax", ajax)
+        }.toString()
+
+        return """
+            (function() {
+                var cfg = $cfg;
+                window.__cgmFetchResults = window.__cgmFetchResults || {};
+                delete window.__cgmFetchResults[cfg.reqId];
+                var headers = {};
+                headers['Accept'] = cfg.ajax ? 'application/json, text/javascript, */*; q=0.01' : 'text/html,*/*';
+                if (cfg.ajax) headers['X-Requested-With'] = 'XMLHttpRequest';
+                if (cfg.body !== null) headers['Content-Type'] = 'application/x-www-form-urlencoded; charset=UTF-8';
+                var controller = (typeof AbortController === 'function') ? new AbortController() : null;
+                var timer = controller ? setTimeout(function() { controller.abort(); }, 25000) : null;
+                var opts = {
+                    method: cfg.method,
+                    credentials: 'same-origin',
+                    cache: 'no-store',
+                    redirect: 'follow',
+                    headers: headers
+                };
+                if (controller) opts.signal = controller.signal;
+                if (cfg.body !== null) opts.body = cfg.body;
+                fetch(cfg.url, opts)
+                    .then(function(res) {
+                        return res.text().then(function(txt) {
+                            if (timer) clearTimeout(timer);
+                            window.__cgmFetchResults[cfg.reqId] = JSON.stringify({
+                                done: true,
+                                ok: res.ok,
+                                status: res.status,
+                                url: res.url || '',
+                                redirected: !!res.redirected,
+                                body: txt.slice(0, 200000)
+                            });
+                        });
+                    })
+                    .catch(function(err) {
+                        if (timer) clearTimeout(timer);
+                        window.__cgmFetchResults[cfg.reqId] = JSON.stringify({
+                            done: true,
+                            ok: false,
+                            status: 0,
+                            url: '',
+                            redirected: false,
+                            body: '',
+                            error: String((err && err.message) || err || 'Network error')
+                        });
+                    });
+            })();
+        """.trimIndent()
+    }
+
+    fun readAndClearFetchResultJs(reqId: String): String {
+        val idJson = JSONObject.quote(reqId)
+        return """
+            (function() {
+                var store = window.__cgmFetchResults;
+                if (!store || !store[$idJson]) return null;
+                var val = store[$idJson];
+                delete store[$idJson];
+                return val;
+            })();
+        """.trimIndent()
+    }
 
     fun installManualAutoDefaultsHookJs(dates: InstallWarrantyDates): String {
         val cfg = JSONObject().apply {

@@ -6,6 +6,7 @@ import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -25,7 +26,8 @@ import java.util.concurrent.atomic.AtomicInteger
  * Strictly allows only CONNECT tunnels to port 443 on public IP addresses (TLS stays end-to-end).
  */
 object Ipv4TunnelProxy {
-    private const val MAX_ACTIVE_SOCKETS = 64
+    // Max 20 concurrent client+upstream pairs so relayExecutor (48 threads) never starves reverseFuture.
+    private const val MAX_ACTIVE_SOCKETS = 40
 
     @Volatile
     private var serverSocket: ServerSocket? = null
@@ -124,15 +126,36 @@ object Ipv4TunnelProxy {
             return false
         }
         if (addr is Inet4Address) {
+            return isPublicIpv4(addr.address)
+        }
+        if (addr is Inet6Address) {
             val bytes = addr.address
             val b0 = bytes[0].toInt() and 0xFF
-            val b1 = bytes[1].toInt() and 0xFF
-            // Block 0.0.0.0/8, CGNAT 100.64.0.0/10, benchmark 198.18.0.0/15, reserved >= 240.0.0.0
-            if (b0 == 0) return false
-            if (b0 == 100 && b1 in 64..127) return false
-            if (b0 == 198 && (b1 == 18 || b1 == 19)) return false
-            if (b0 >= 240) return false
+            // Block IPv6 Unique Local Addresses (fc00::/7)
+            if ((b0 and 0xFE) == 0xFC) return false
+            // Block IPv4-mapped IPv6 addresses (::ffff:a.b.c.d) unless the embedded IPv4 is public.
+            val isIpv4Mapped = (0..9).all { bytes[it] == 0.toByte() } &&
+                bytes[10] == 0xFF.toByte() &&
+                bytes[11] == 0xFF.toByte()
+            if (isIpv4Mapped) {
+                return isPublicIpv4(bytes.copyOfRange(12, 16))
+            }
         }
+        return true
+    }
+
+    private fun isPublicIpv4(bytes: ByteArray): Boolean {
+        val b0 = bytes[0].toInt() and 0xFF
+        val b1 = bytes[1].toInt() and 0xFF
+        // Block 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16,
+        // 172.16.0.0/12, 192.168.0.0/16, 198.18.0.0/15, multicast/reserved >= 224.0.0.0
+        if (b0 == 0 || b0 == 10 || b0 == 127) return false
+        if (b0 == 100 && b1 in 64..127) return false
+        if (b0 == 169 && b1 == 254) return false
+        if (b0 == 172 && b1 in 16..31) return false
+        if (b0 == 192 && b1 == 168) return false
+        if (b0 == 198 && (b1 == 18 || b1 == 19)) return false
+        if (b0 >= 224) return false
         return true
     }
 
@@ -203,10 +226,13 @@ object Ipv4TunnelProxy {
     }
 
     private fun sendSimpleResponse(out: OutputStream, status: String) {
+        val raw = if (status.startsWith("200")) {
+            "HTTP/1.1 $status\r\n\r\n"
+        } else {
+            "HTTP/1.1 $status\r\nConnection: close\r\n\r\n"
+        }
         runCatching {
-            out.write("HTTP/1.1 $status\r\nConnection: close\r\n\r\n".takeIf {
-                !status.startsWith("200")
-            }?.toByteArray(Charsets.ISO_8859_1) ?: "HTTP/1.1 $status\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
+            out.write(raw.toByteArray(Charsets.ISO_8859_1))
             out.flush()
         }
     }

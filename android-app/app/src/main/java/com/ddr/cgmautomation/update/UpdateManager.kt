@@ -13,6 +13,7 @@ import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class UpdateInfo(
     val status: Status,
@@ -21,7 +22,8 @@ data class UpdateInfo(
     val downloadUrl: String = "",
     val releaseNotes: String = "",
     val source: String = "",
-    val message: String = ""
+    val message: String = "",
+    val httpCode: Int = 0
 ) {
     enum class Status {
         UP_TO_DATE,
@@ -35,8 +37,10 @@ object UpdateManager {
     const val GITHUB_RELEASES_WEB_URL = "https://github.com/ddrchromebook-tech/CGM/releases"
     private const val GITHUB_LATEST_API = "https://api.github.com/repos/ddrchromebook-tech/CGM/releases/latest"
     private const val MAX_APK_BYTES = 50L * 1024L * 1024L
+    private const val MIN_APK_BYTES = 1024L
     private const val MAX_REDIRECTS = 5
-    private val VERSION_TAG_REGEX = Regex("^v?\\d+(\\.\\d+){0,3}$")
+    private val downloadInProgress = AtomicBoolean(false)
+    private val VERSION_TAG_REGEX = Regex("^[vV]?\\d+(\\.\\d+){0,3}$")
     private val TRUSTED_GITHUB_HOSTS = setOf(
         "api.github.com",
         "github.com",
@@ -45,8 +49,8 @@ object UpdateManager {
     )
 
     fun compareVersions(a: String, b: String): Int {
-        val partsA = a.trim().removePrefix("v").split(".").map { it.filter(Char::isDigit).toIntOrNull() ?: 0 }
-        val partsB = b.trim().removePrefix("v").split(".").map { it.filter(Char::isDigit).toIntOrNull() ?: 0 }
+        val partsA = a.trim().trimStart('v', 'V').split(".").map { it.filter(Char::isDigit).toIntOrNull() ?: 0 }
+        val partsB = b.trim().trimStart('v', 'V').split(".").map { it.filter(Char::isDigit).toIntOrNull() ?: 0 }
         val len = maxOf(partsA.size, partsB.size)
         for (i in 0 until len) {
             val va = partsA.getOrElse(i) { 0 }
@@ -57,9 +61,11 @@ object UpdateManager {
     }
 
     internal fun isTrustedDownloadUrl(urlStr: String): Boolean = runCatching {
+        if (urlStr.any { it == '\\' || it.code < 32 }) return@runCatching false
         val url = URL(urlStr)
         val host = url.host.lowercase()
         url.protocol.equals("https", ignoreCase = true) &&
+            url.userInfo == null &&
             (url.port == -1 || url.port == 443) &&
             host in TRUSTED_GITHUB_HOSTS
     }.getOrDefault(false)
@@ -70,22 +76,23 @@ object UpdateManager {
             if (result.status == UpdateInfo.Status.UPDATE_AVAILABLE || result.status == UpdateInfo.Status.UP_TO_DATE) {
                 return result
             }
+            if (result.httpCode == 401 || result.httpCode == 403 || result.httpCode == 404) {
+                return UpdateInfo(
+                    status = UpdateInfo.Status.MANUAL_BROWSER_NEEDED,
+                    currentVersion = currentVersion,
+                    httpCode = result.httpCode,
+                    message = "Repo is private or requires login. Tap \"GitHub Releases\" to check in browser."
+                )
+            }
+            return result
         }
 
-        val ghFailure = ghAttempt.exceptionOrNull()?.message ?: ghAttempt.getOrNull()?.message.orEmpty()
-        return if (ghFailure.contains("404") || ghFailure.contains("401") || ghFailure.contains("403")) {
-            UpdateInfo(
-                status = UpdateInfo.Status.MANUAL_BROWSER_NEEDED,
-                currentVersion = currentVersion,
-                message = "Repo is private or requires login. Tap \"GitHub Releases\" to check in browser."
-            )
-        } else {
-            UpdateInfo(
-                status = UpdateInfo.Status.ERROR,
-                currentVersion = currentVersion,
-                message = ghFailure.ifEmpty { "Unable to reach GitHub Releases." }
-            )
-        }
+        val ghFailure = ghAttempt.exceptionOrNull()?.message.orEmpty()
+        return UpdateInfo(
+            status = UpdateInfo.Status.ERROR,
+            currentVersion = currentVersion,
+            message = ghFailure.ifEmpty { "Unable to reach GitHub Releases." }
+        )
     }
 
     private fun queryGitHubLatest(currentVersion: String, githubToken: String): UpdateInfo {
@@ -107,6 +114,7 @@ object UpdateManager {
                 return UpdateInfo(
                     status = UpdateInfo.Status.ERROR,
                     currentVersion = currentVersion,
+                    httpCode = code,
                     message = "GitHub HTTP $code"
                 )
             }
@@ -122,7 +130,7 @@ object UpdateManager {
             }
             val json = JSONObject(body)
             val rawTag = json.optString("tag_name", "").trim()
-            val tag = if (VERSION_TAG_REGEX.matches(rawTag)) rawTag.removePrefix("v") else ""
+            val tag = if (VERSION_TAG_REGEX.matches(rawTag)) rawTag.trimStart('v', 'V') else ""
             val notes = json.optString("body", "").take(1000)
             val assets = json.optJSONArray("assets")
             var apkUrl = ""
@@ -173,83 +181,98 @@ object UpdateManager {
         githubToken: String,
         onProgress: ((percent: Int) -> Unit)? = null
     ): File {
+        if (!downloadInProgress.compareAndSet(false, true)) {
+            throw IllegalStateException("An update download is already in progress.")
+        }
         val dir = File(context.cacheDir, "updates").apply { mkdirs() }
+        val partFile = File(dir, "cgm-update.apk.part")
         val outFile = File(dir, "cgm-update.apk")
 
         var currentUrl = downloadUrl.trim()
         var redirects = 0
-        while (true) {
-            if (!isTrustedDownloadUrl(currentUrl)) {
-                throw SecurityException("Untrusted update download URL blocked.")
-            }
-            val parsed = URL(currentUrl)
-            val conn = (parsed.openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                instanceFollowRedirects = false
-                connectTimeout = 10000
-                readTimeout = 60000
-                setRequestProperty("User-Agent", "CGM-Automation-Android")
-                // Never forward Authorization header outside api.github.com (e.g., on CDN redirects).
-                if (githubToken.isNotBlank() && parsed.host.equals("api.github.com", ignoreCase = true)) {
-                    setRequestProperty("Authorization", "Bearer ${githubToken.trim()}")
-                    setRequestProperty("Accept", "application/octet-stream")
+        try {
+            while (true) {
+                if (!isTrustedDownloadUrl(currentUrl)) {
+                    throw SecurityException("Untrusted update download URL blocked.")
                 }
-            }
-
-            try {
-                val code = conn.responseCode
-                if (code in 300..399) {
-                    val location = conn.getHeaderField("Location")?.trim().orEmpty()
-                    if (location.isEmpty() || ++redirects > MAX_REDIRECTS) {
-                        throw IllegalStateException("Too many or invalid redirects while downloading update.")
+                val parsed = URL(currentUrl)
+                val conn = (parsed.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    instanceFollowRedirects = false
+                    connectTimeout = 10000
+                    readTimeout = 60000
+                    setRequestProperty("User-Agent", "CGM-Automation-Android")
+                    // Never forward Authorization header outside api.github.com (e.g., on CDN redirects).
+                    if (githubToken.isNotBlank() && parsed.host.equals("api.github.com", ignoreCase = true)) {
+                        setRequestProperty("Authorization", "Bearer ${githubToken.trim()}")
+                        setRequestProperty("Accept", "application/octet-stream")
                     }
-                    currentUrl = URL(parsed, location).toString()
-                    continue
-                }
-                if (code !in 200..299) {
-                    throw IllegalStateException("Download failed (HTTP $code)")
-                }
-                val contentLength = conn.contentLengthLong
-                if (contentLength > MAX_APK_BYTES) {
-                    throw IllegalStateException("Update file exceeds maximum allowed size (50 MB).")
                 }
 
-                var totalBytes = 0L
-                var lastReportedPct = -1
-                conn.inputStream.use { input ->
-                    FileOutputStream(outFile).use { output ->
-                        val buf = ByteArray(16_384)
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            totalBytes += n
-                            if (totalBytes > MAX_APK_BYTES) {
-                                throw IllegalStateException("Update download exceeded maximum allowed size (50 MB).")
-                            }
-                            output.write(buf, 0, n)
-                            if (onProgress != null && contentLength > 0L) {
-                                val pct = ((totalBytes * 100L) / contentLength).toInt().coerceIn(0, 100)
-                                if (pct != lastReportedPct) {
-                                    lastReportedPct = pct
-                                    onProgress(pct)
+                try {
+                    val code = conn.responseCode
+                    if (code in 300..399) {
+                        val location = conn.getHeaderField("Location")?.trim().orEmpty()
+                        if (location.isEmpty() || ++redirects > MAX_REDIRECTS) {
+                            throw IllegalStateException("Too many or invalid redirects while downloading update.")
+                        }
+                        currentUrl = URL(parsed, location).toString()
+                        continue
+                    }
+                    if (code !in 200..299) {
+                        throw IllegalStateException("Download failed (HTTP $code)")
+                    }
+                    val contentLength = conn.contentLengthLong
+                    if (contentLength > MAX_APK_BYTES) {
+                        throw IllegalStateException("Update file exceeds maximum allowed size (50 MB).")
+                    }
+
+                    var totalBytes = 0L
+                    var lastReportedPct = -1
+                    conn.inputStream.use { input ->
+                        FileOutputStream(partFile).use { output ->
+                            val buf = ByteArray(16_384)
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n <= 0) break
+                                totalBytes += n
+                                if (totalBytes > MAX_APK_BYTES) {
+                                    throw IllegalStateException("Update download exceeded maximum allowed size (50 MB).")
+                                }
+                                output.write(buf, 0, n)
+                                if (onProgress != null && contentLength > 0L) {
+                                    val pct = ((totalBytes * 100L) / contentLength).toInt().coerceIn(0, 100)
+                                    if (pct != lastReportedPct) {
+                                        lastReportedPct = pct
+                                        onProgress(pct)
+                                    }
                                 }
                             }
                         }
                     }
+                    if (totalBytes < MIN_APK_BYTES || !hasZipMagicHeader(partFile)) {
+                        throw IllegalStateException("Downloaded file is not a valid APK package.")
+                    }
+                    if (outFile.exists() && !outFile.delete()) {
+                        throw IllegalStateException("Unable to replace previous update file.")
+                    }
+                    if (!partFile.renameTo(outFile)) {
+                        partFile.copyTo(outFile, overwrite = true)
+                        partFile.delete()
+                    }
+                    if (onProgress != null && lastReportedPct < 100) {
+                        onProgress(100)
+                    }
+                    return outFile
+                } catch (t: Throwable) {
+                    runCatching { partFile.delete() }
+                    throw t
+                } finally {
+                    conn.disconnect()
                 }
-                if (onProgress != null && lastReportedPct < 100) {
-                    onProgress(100)
-                }
-                if (!hasZipMagicHeader(outFile)) {
-                    throw IllegalStateException("Downloaded file is not a valid APK package.")
-                }
-                return outFile
-            } catch (t: Throwable) {
-                runCatching { outFile.delete() }
-                throw t
-            } finally {
-                conn.disconnect()
             }
+        } finally {
+            downloadInProgress.set(false)
         }
     }
 
@@ -266,7 +289,7 @@ object UpdateManager {
     }.getOrDefault(false)
 
     fun canInstallPackages(context: Context): Boolean =
-        runCatching { context.packageManager.canRequestPackageInstalls() }.getOrDefault(true)
+        runCatching { context.packageManager.canRequestPackageInstalls() }.getOrDefault(false)
 
     fun openInstallPermissionSettings(context: Context) {
         val intent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
@@ -277,6 +300,9 @@ object UpdateManager {
     }
 
     fun launchApkInstaller(context: Context, apkFile: File) {
+        require(apkFile.exists() && apkFile.length() >= MIN_APK_BYTES) {
+            "APK file is missing or incomplete."
+        }
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", apkFile)
         val intent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, "application/vnd.android.package-archive")

@@ -15,10 +15,10 @@ Automates **Masters → Device Masters (`Add device`)** and **Masters → Vehicl
 - **Device Masters only:** `npm run device`
 - **Vehicle Master only:** Double-click [run_vehicle.bat](run_vehicle.bat) (or `npm run vehicle`)
 - **Auto-submit without confirmation pauses:** `npm run auto`
-- **PC Wi-Fi Bridge (for Android APK):** Double-click [run_bridge.bat](run_bridge.bat) (or `npm run bridge`)
+- **PC Wi-Fi Bridge (optional, Bearer-token protected):** Double-click [run_bridge.bat](run_bridge.bat) (or `npm run bridge`) — prints a per-run `Authorization: Bearer <token>` required by `/api/*`.
 
 ## Android App (`android-app/`)
-- **Prebuilt APK (`v2.7.0` — standalone mobile, session keep-alive fix, CGM slate+bronze theme, Copy SIMs & Vehicle Paste/Clear):** [apk/CGM-Automation-v2.7.0.apk](apk/CGM-Automation-v2.7.0.apk)
+- **Prebuilt APK (`v2.8.0` — standalone mobile, WebView same-origin session bridge fix, full security & reliability audit):** [apk/CGM-Automation-v2.8.0.apk](apk/CGM-Automation-v2.8.0.apk)
 - Includes a built-in `WebView` browser mode (runs directly on the phone) and a PC Wi-Fi Bridge mode (`pc_bridge.js`).
 - Build APK locally with `./gradlew assembleDebug` inside `android-app/` (outputs `app/build/outputs/apk/debug/app-debug.apk`).
 

@@ -36,7 +36,10 @@ function parseArgs(argv) {
       args.autoSubmit = true;
     } else if (arg === "--paste") {
       args.paste = true;
-    } else if (arg === "--file" && argv[i + 1]) {
+    } else if (arg === "--file") {
+      if (!argv[i + 1]) {
+        throw new Error("Missing file path after --file.");
+      }
       args.file = path.resolve(argv[++i]);
     } else if (arg === "--help" || arg === "-h") {
       console.log(`Usage:
@@ -54,6 +57,8 @@ Options:
   --help, -h      Show this help message
 `);
       process.exit(0);
+    } else {
+      throw new Error(`Unknown option: ${arg}`);
     }
   }
   return args;
@@ -152,6 +157,7 @@ async function processDeviceAndVehicleBatch(page, rl, devices, autoSubmit) {
     // Step 2: Immediately open Vehicle Master, check IMEI, and prefill fixed fields BEFORE asking Vehicle Reg
     let reg = device.vehicleReg;
     let prefilledDevVal = null;
+    let vehicle = null;
 
     if (!reg) {
       try {
@@ -175,24 +181,56 @@ async function processDeviceAndVehicleBatch(page, rl, devices, autoSubmit) {
             "ALREADY_REGISTERED",
             err.message
           );
-          await cancelOpenModal(page);
-          continue;
+        } else {
+          console.error(`  [VEHICLE PREFILL ERROR] ${device.imei}: ${err.message}`);
+          logVehicleCsv(
+            {
+              vehicleReg: "",
+              imei: device.imei,
+              rtoCode: "",
+              districtName: "",
+              ...VEHICLE_DEFAULTS,
+              ...computeInstallAndWarrantyDates(),
+            },
+            "",
+            "ERROR",
+            err.message
+          );
         }
-        throw err;
+        await cancelOpenModal(page);
+        continue;
       }
 
-      reg = await askQuestion(
-        rl,
-        `\n  Now add Vehicle for IMEI ${device.imei} — enter Vehicle Reg No (e.g., GJ16UU5529, or press Enter to skip): `
-      );
-      if (!reg.trim()) {
-        await cancelOpenModal(page);
-        console.log(`  [SKIPPED VEHICLE] No Vehicle Reg entered for ${device.imei}.`);
+      while (true) {
+        reg = await askQuestion(
+          rl,
+          `\n  Now add Vehicle for IMEI ${device.imei} — enter Vehicle Reg No (e.g., GJ16UU5529, or press Enter to skip): `
+        );
+        if (!reg.trim()) {
+          await cancelOpenModal(page);
+          console.log(`  [SKIPPED VEHICLE] No Vehicle Reg entered for ${device.imei}.`);
+          vehicle = null;
+          break;
+        }
+        try {
+          vehicle = buildVehicleEntry(reg.trim(), device.imei);
+          break;
+        } catch (err) {
+          console.error(`  Invalid Vehicle Reg: ${err.message}`);
+        }
+      }
+      if (!vehicle) {
+        continue;
+      }
+    } else {
+      try {
+        vehicle = buildVehicleEntry(reg.trim(), device.imei);
+      } catch (err) {
+        console.error(`  [VEHICLE ERROR] ${reg}: ${err.message}`);
         continue;
       }
     }
 
-    const vehicle = buildVehicleEntry(reg.trim(), device.imei);
     printVehicleSummary(vehicle, i, devices.length);
 
     let matchedDistrict = vehicle.districtName;
@@ -264,7 +302,12 @@ async function main() {
       if (!nextRaw.trim()) {
         break;
       }
-      devices = parseDevices(nextRaw);
+      try {
+        devices = parseDevices(nextRaw);
+      } catch (err) {
+        console.error(`\n  Invalid GPSBull block: ${err.message}`);
+        continue;
+      }
       keepRunning = await processDeviceAndVehicleBatch(page, rl, devices, args.autoSubmit);
     }
 

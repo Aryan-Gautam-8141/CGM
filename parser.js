@@ -26,16 +26,25 @@ const VEHICLE_DEFAULTS = Object.freeze({
   serviceTypeValue: "1",
 });
 
+const MAX_INPUT_LENGTH = 50000;
+const INVISIBLE_CHARS_REGEX = /[\u200B-\u200F\u202A-\u202E\uFEFF]/g;
+
+function sanitizeInputText(rawText) {
+  if (typeof rawText !== "string") return "";
+  return rawText.replace(INVISIBLE_CHARS_REGEX, "").replace(/\u00A0/g, " ");
+}
+
 /**
  * Splits raw pasted text containing one or more GPSBull AI device blocks into
  * individual block strings.
  */
 function splitDeviceBlocks(rawText) {
-  if (!rawText || !rawText.trim()) {
+  const sanitized = sanitizeInputText(rawText);
+  if (!sanitized.trim()) {
     return [];
   }
 
-  const normalized = rawText.replace(/\r\n/g, "\n").trim();
+  const normalized = sanitized.replace(/\r\n/g, "\n").trim();
   const lines = normalized.split("\n");
   const blocks = [];
   let current = [];
@@ -44,9 +53,10 @@ function splitDeviceBlocks(rawText) {
     const trimmed = line.trim();
     const isDetailsHeader = /^\*?Details\*?/i.test(trimmed);
     const isUidLine = /^UID\s*:/i.test(trimmed);
+    const isImeiLine = /^IMEI\s*:/i.test(trimmed);
 
     const hasImeiAlready = current.some((l) => /^IMEI\s*:/i.test(l.trim()));
-    if ((isDetailsHeader && current.length > 0) || (isUidLine && hasImeiAlready)) {
+    if ((isDetailsHeader && current.length > 0) || ((isUidLine || isImeiLine) && hasImeiAlready)) {
       blocks.push(current.join("\n").trim());
       current = [];
     }
@@ -75,13 +85,14 @@ function extractField(block, label) {
  * Always uses "Billing Network" (never "Active Network") to assign E SIM 1 and E SIM 2.
  */
 function parseDeviceBlock(block, index = 0) {
+  const cleanBlock = sanitizeInputText(block);
   const label = `Device #${index + 1}`;
-  const imei = extractField(block, "IMEI").replace(/\s+/g, "");
-  const iccid = extractField(block, "ICCID").replace(/\s+/g, "").toUpperCase();
-  const phone1 = extractField(block, "Phone\\s*1").replace(/\D+/g, "");
-  const phone2 = extractField(block, "Phone\\s*2").replace(/\D+/g, "");
-  const phone3 = extractField(block, "Phone\\s*3").replace(/\D+/g, "");
-  const billingNetworkRaw = extractField(block, "Billing\\s*Network");
+  const imei = extractField(cleanBlock, "IMEI").replace(/\s+/g, "");
+  const iccid = extractField(cleanBlock, "ICCID").replace(/\s+/g, "").toUpperCase();
+  const phone1 = extractField(cleanBlock, "Phone\\s*1").replace(/\D+/g, "");
+  const phone2 = extractField(cleanBlock, "Phone\\s*2").replace(/\D+/g, "");
+  const phone3 = extractField(cleanBlock, "Phone\\s*3").replace(/\D+/g, "");
+  const billingNetworkRaw = extractField(cleanBlock, "Billing\\s*Network");
 
   if (!/^[1-9][0-9]{6,21}$/.test(imei)) {
     throw new Error(`${label}: Invalid or missing IMEI ("${imei}"). Must be 7-22 digits.`);
@@ -99,6 +110,11 @@ function parseDeviceBlock(block, index = 0) {
   if (symbols.length !== 2) {
     throw new Error(
       `${label} (IMEI ${imei}): Expected 2 symbols in "Billing Network" (e.g., A+V, V+B), got "${billingNetworkRaw}".`
+    );
+  }
+  if (symbols[0] === symbols[1]) {
+    throw new Error(
+      `${label} (IMEI ${imei}): Duplicate Billing Network symbol "${symbols[0]}" in "${billingNetworkRaw}". E SIM 1 and E SIM 2 must be different operators.`
     );
   }
 
@@ -124,11 +140,11 @@ function parseDeviceBlock(block, index = 0) {
     };
   });
 
-  const vehicleRegRaw = extractField(block, "Vehicle(?:\\s*Reg(?:\\s*No\\.?)?|\\s*No\\.?)?");
+  const vehicleRegRaw = extractField(cleanBlock, "Vehicle(?:\\s*Reg(?:\\s*No\\.?)?|\\s*No\\.?)?");
 
   return {
-    uid: extractField(block, "UID"),
-    vahan: extractField(block, "Vahan"),
+    uid: extractField(cleanBlock, "UID"),
+    vahan: extractField(cleanBlock, "Vahan"),
     imei,
     iccid,
     billingNetwork: symbols.join("+"),
@@ -151,7 +167,11 @@ function parseDeviceBlock(block, index = 0) {
  * Parses one or more GPSBull AI device blocks from raw text.
  */
 function parseDevices(rawText) {
-  const blocks = splitDeviceBlocks(rawText);
+  const sanitized = sanitizeInputText(rawText);
+  if (sanitized.length > MAX_INPUT_LENGTH) {
+    throw new Error(`Input too large (max ${MAX_INPUT_LENGTH} characters).`);
+  }
+  const blocks = splitDeviceBlocks(sanitized);
   if (blocks.length === 0) {
     throw new Error("No GPSBull device blocks found (missing IMEI / ICCID fields).");
   }
@@ -159,15 +179,15 @@ function parseDevices(rawText) {
 }
 
 /**
- * Normalizes and validates a vehicle registration number (capital letters + digits only, max 29).
+ * Normalizes and validates a vehicle registration number (capital letters + digits only, length 5-29).
  */
 function normalizeVehicleReg(rawReg) {
-  const cleaned = String(rawReg ?? "")
+  const cleaned = sanitizeInputText(String(rawReg ?? ""))
     .toUpperCase()
     .replace(/[^A-Z0-9]/g, "");
-  if (!/^[A-Z]{2}[0-9]{1,2}[A-Z0-9]{1,25}$/.test(cleaned) || cleaned.length > 29) {
+  if (!/^[A-Z]{2}[0-9]{1,2}[A-Z0-9]{1,25}$/.test(cleaned) || cleaned.length < 5 || cleaned.length > 29) {
     throw new Error(
-      `Invalid Vehicle Reg "${rawReg}". Expected format like GJ16UU5529 (letters + digits, max 29 chars).`
+      `Invalid Vehicle Reg "${rawReg}". Expected full plate like GJ16UU5529 (5-29 alphanumeric chars).`
     );
   }
   return cleaned;

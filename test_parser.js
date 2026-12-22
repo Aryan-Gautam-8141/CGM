@@ -5,11 +5,13 @@ const assert = require("node:assert/strict");
 const {
   parseDevices,
   parseDeviceBlock,
+  normalizeVehicleReg,
   resolveDistrictFromReg,
   computeInstallAndWarrantyDates,
   buildVehicleEntry,
   parseVehicleListText,
 } = require("./parser");
+const { sanitizeCsvCell } = require("./portal_helpers");
 
 const SAMPLE_A_V = `*Details* ✓
 UID: 261103174653636
@@ -176,4 +178,40 @@ test("parses vehicle list text and optional Vehicle line inside GPSBull block", 
 
   const [combined] = parseDevices(`${SAMPLE_A_V}\nVehicle: GJ16UU5529`);
   assert.equal(combined.vehicleReg, "GJ16UU5529");
+});
+
+test("blocks duplicate networks, invisible chars, repeated IMEIs, short plates, and oversized input", () => {
+  const dup = SAMPLE_A_V.replace("Billing Network: A+V", "Billing Network: A+A");
+  assert.throws(() => parseDeviceBlock(dup, 0), /Duplicate Billing Network symbol/);
+
+  const invisible = `\u200B\uFEFF${SAMPLE_A_V.replace("IMEI: ", "IMEI:\u00A0")}`;
+  const [clean] = parseDevices(invisible);
+  assert.equal(clean.imei, "864000080673168");
+
+  const bareBlocks = `IMEI: 864000080673168
+ICCID: 89914909100031449990
+Phone 1: 5754343438897
+Phone 3: 5755171161488
+Billing Network: A+V
+IMEI: 864000082406385
+ICCID: 89914909100031161371
+Phone 2: 5752172571018
+Phone 3: 5755171136126
+Billing Network: V+B`;
+  const split = parseDevices(bareBlocks);
+  assert.equal(split.length, 2);
+  assert.equal(split[1].imei, "864000082406385");
+
+  assert.throws(() => normalizeVehicleReg("GJ16"), /Invalid Vehicle Reg/);
+  assert.throws(() => parseDevices("A".repeat(50001)), /Input too large/);
+});
+
+test("neutralizes CSV formula injection payloads", () => {
+  assert.equal(sanitizeCsvCell("=CMD|' /C calc'!A0"), `"'=CMD|' /C calc'!A0"`);
+  assert.equal(sanitizeCsvCell("+1+2"), `"'+1+2"`);
+  assert.equal(sanitizeCsvCell("-10"), `"'-10"`);
+  assert.equal(sanitizeCsvCell("@SUM(A1:A2)"), `"'@SUM(A1:A2)"`);
+  assert.equal(sanitizeCsvCell("\t=1"), `"'\t=1"`);
+  assert.equal(sanitizeCsvCell("\r=1"), `"'\r=1"`);
+  assert.equal(sanitizeCsvCell('normal "text"'), `"normal ""text"""`);
 });

@@ -89,17 +89,23 @@ object GpsBullParser {
         "V" to NetworkSlot("Vodafone", "2", "phone3")
     )
 
+    private const val MAX_INPUT_LENGTH = 50_000
+    private val INVISIBLE_CHARS_REGEX = Regex("[\\u200B-\\u200F\\u202A-\\u202E\\uFEFF]")
     private val IMEI_REGEX = Regex("^[1-9][0-9]{6,21}$")
     private val ICCID_REGEX = Regex("^[A-Z0-9]{18,22}$")
     private val SIM_REGEX = Regex("^[1-9][0-9]{9,29}$")
     private val REG_REGEX = Regex("^[A-Z]{2}[0-9]{1,2}[A-Z0-9]{1,25}$")
 
+    private fun sanitizeInput(rawText: String): String =
+        rawText.replace(INVISIBLE_CHARS_REGEX, "").replace('\u00A0', ' ')
+
     fun isValidImei(rawImei: String): Boolean =
-        IMEI_REGEX.matches(rawImei.replace(Regex("\\s+"), ""))
+        IMEI_REGEX.matches(sanitizeInput(rawImei).replace(Regex("\\s+"), ""))
 
     fun splitDeviceBlocks(rawText: String): List<String> {
-        if (rawText.isBlank()) return emptyList()
-        val lines = rawText.replace("\r\n", "\n").trim().split("\n")
+        val sanitized = sanitizeInput(rawText)
+        if (sanitized.isBlank()) return emptyList()
+        val lines = sanitized.replace("\r\n", "\n").trim().split("\n")
         val blocks = mutableListOf<String>()
         var current = mutableListOf<String>()
 
@@ -107,9 +113,10 @@ object GpsBullParser {
             val trimmed = line.trim()
             val isDetailsHeader = Regex("^\\*?Details\\*?", RegexOption.IGNORE_CASE).containsMatchIn(trimmed)
             val isUidLine = Regex("^UID\\s*:", RegexOption.IGNORE_CASE).containsMatchIn(trimmed)
+            val isImeiLine = Regex("^IMEI\\s*:", RegexOption.IGNORE_CASE).containsMatchIn(trimmed)
             val hasImeiAlready = current.any { Regex("^IMEI\\s*:", RegexOption.IGNORE_CASE).containsMatchIn(it.trim()) }
 
-            if ((isDetailsHeader && current.isNotEmpty()) || (isUidLine && hasImeiAlready)) {
+            if ((isDetailsHeader && current.isNotEmpty()) || ((isUidLine || isImeiLine) && hasImeiAlready)) {
                 blocks.add(current.joinToString("\n").trim())
                 current = mutableListOf()
             }
@@ -132,13 +139,14 @@ object GpsBullParser {
     }
 
     fun parseDeviceBlock(block: String, index: Int = 0): DeviceEntry {
+        val cleanBlock = sanitizeInput(block)
         val label = "Device #${index + 1}"
-        val imei = extractField(block, "IMEI").replace(Regex("\\s+"), "")
-        val iccid = extractField(block, "ICCID").replace(Regex("\\s+"), "").uppercase(Locale.US)
-        val phone1 = extractField(block, "Phone\\s*1").replace(Regex("\\D+"), "")
-        val phone2 = extractField(block, "Phone\\s*2").replace(Regex("\\D+"), "")
-        val phone3 = extractField(block, "Phone\\s*3").replace(Regex("\\D+"), "")
-        val billingNetworkRaw = extractField(block, "Billing\\s*Network")
+        val imei = extractField(cleanBlock, "IMEI").replace(Regex("\\s+"), "")
+        val iccid = extractField(cleanBlock, "ICCID").replace(Regex("\\s+"), "").uppercase(Locale.US)
+        val phone1 = extractField(cleanBlock, "Phone\\s*1").replace(Regex("\\D+"), "")
+        val phone2 = extractField(cleanBlock, "Phone\\s*2").replace(Regex("\\D+"), "")
+        val phone3 = extractField(cleanBlock, "Phone\\s*3").replace(Regex("\\D+"), "")
+        val billingNetworkRaw = extractField(cleanBlock, "Billing\\s*Network")
 
         require(IMEI_REGEX.matches(imei)) {
             "$label: Invalid or missing IMEI (\"$imei\"). Must be 7-22 digits."
@@ -155,6 +163,9 @@ object GpsBullParser {
         require(symbols.size == 2) {
             "$label (IMEI $imei): Expected 2 symbols in \"Billing Network\" (e.g., A+V, V+B), got \"$billingNetworkRaw\"."
         }
+        require(symbols[0] != symbols[1]) {
+            "$label (IMEI $imei): Duplicate Billing Network symbol \"${symbols[0]}\" in \"$billingNetworkRaw\". E SIM 1 and E SIM 2 must be different operators."
+        }
 
         val phones = mapOf("phone1" to phone1, "phone2" to phone2, "phone3" to phone3)
         val resolved = symbols.mapIndexed { slotIdx, sym ->
@@ -169,11 +180,11 @@ object GpsBullParser {
             mapping to sim
         }
 
-        val vehicleRegRaw = extractField(block, "Vehicle(?:\\s*Reg(?:\\s*No\\.?)?|\\s*No\\.?)?")
+        val vehicleRegRaw = extractField(cleanBlock, "Vehicle(?:\\s*Reg(?:\\s*No\\.?)?|\\s*No\\.?)?")
 
         return DeviceEntry(
-            uid = extractField(block, "UID"),
-            vahan = extractField(block, "Vahan"),
+            uid = extractField(cleanBlock, "UID"),
+            vahan = extractField(cleanBlock, "Vahan"),
             imei = imei,
             iccid = iccid,
             billingNetwork = symbols.joinToString("+"),
@@ -184,12 +195,16 @@ object GpsBullParser {
             esim2ProviderName = resolved[1].first.providerName,
             esim2ProviderValue = resolved[1].first.providerValue,
             vehicleReg = if (vehicleRegRaw.isNotEmpty()) normalizeVehicleReg(vehicleRegRaw) else "",
-            rawBlock = block
+            rawBlock = cleanBlock
         )
     }
 
     fun parseDevices(rawText: String): List<DeviceEntry> {
-        val blocks = splitDeviceBlocks(rawText)
+        val sanitized = sanitizeInput(rawText)
+        require(sanitized.length <= MAX_INPUT_LENGTH) {
+            "Input too large (max $MAX_INPUT_LENGTH characters)."
+        }
+        val blocks = splitDeviceBlocks(sanitized)
         require(blocks.isNotEmpty()) { "No GPSBull device blocks found (missing IMEI / ICCID fields)." }
         return blocks.mapIndexed { idx, block -> parseDeviceBlock(block, idx) }
     }
@@ -200,9 +215,9 @@ object GpsBullParser {
             .joinToString("\n")
 
     fun normalizeVehicleReg(rawReg: String): String {
-        val cleaned = rawReg.uppercase(Locale.US).replace(Regex("[^A-Z0-9]"), "")
-        require(REG_REGEX.matches(cleaned) && cleaned.length <= 29) {
-            "Invalid Vehicle Reg \"$rawReg\". Expected format like GJ16UU5529 (letters + digits, max 29 chars)."
+        val cleaned = sanitizeInput(rawReg).uppercase(Locale.US).replace(Regex("[^A-Z0-9]"), "")
+        require(REG_REGEX.matches(cleaned) && cleaned.length in 5..29) {
+            "Invalid Vehicle Reg \"$rawReg\". Expected full plate like GJ16UU5529 (5-29 alphanumeric chars)."
         }
         return cleaned
     }

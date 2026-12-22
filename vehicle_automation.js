@@ -42,7 +42,10 @@ function parseArgs(argv) {
       args.autoSubmit = true;
     } else if (arg === "--paste") {
       args.paste = true;
-    } else if (arg === "--file" && argv[i + 1]) {
+    } else if (arg === "--file") {
+      if (!argv[i + 1]) {
+        throw new Error("Missing file path after --file.");
+      }
       args.file = path.resolve(argv[++i]);
     } else if (arg === "--help" || arg === "-h") {
       console.log(`Usage:
@@ -55,6 +58,8 @@ Options:
   --help, -h      Show this help message
 `);
       process.exit(0);
+    } else {
+      throw new Error(`Unknown option: ${arg}`);
     }
   }
   return args;

@@ -44,7 +44,7 @@ object GpsBullBotMatcher {
                 return true
             }
             val digits = hint.replace(NON_DIGITS_REGEX, "")
-            if (digits.contains(BOT_PHONE_LOCAL)) {
+            if (digits == BOT_PHONE_LOCAL || digits == BOT_PHONE_E164 || digits == "0$BOT_PHONE_LOCAL") {
                 return true
             }
         }
@@ -77,12 +77,14 @@ object GpsBullBotMatcher {
             if (raw.isEmpty() || raw.length > MAX_BODY_CHARS) continue
             if (!IMEI_LABEL_REGEX.containsMatchIn(raw) || !ICCID_LABEL_REGEX.containsMatchIn(raw)) continue
 
-            val combinedSenders = if (candidate.senderHints.isEmpty()) {
-                globalSenderHints
+            // If MessagingStyle provided per-message sender hints, verify them strictly
+            // so a group/conversation title cannot spoof a different sender.
+            val effectiveSenders = if (candidate.senderHints.any { it.isNotBlank() }) {
+                candidate.senderHints
             } else {
-                candidate.senderHints + globalSenderHints
+                globalSenderHints
             }
-            if (!isGpsBullSender(combinedSenders)) continue
+            if (!isGpsBullSender(effectiveSenders)) continue
 
             val devices = runCatching { GpsBullParser.parseDevices(raw) }.getOrNull().orEmpty()
             if (devices.isEmpty()) continue

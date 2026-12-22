@@ -26,19 +26,19 @@ import com.ddr.cgmautomation.storage.AppPrefs
 class GpsBullNotificationListener : NotificationListenerService() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val dedupLock = Any()
 
-    @Volatile
     private var lastSignature: String = ""
-
-    @Volatile
     private var lastCapturedMs: Long = 0L
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
-        val pkg = sbn?.packageName ?: return
+        if (sbn == null || sbn.isOngoing) return
+        val pkg = sbn.packageName ?: return
         if (!GpsBullBotMatcher.isAllowedPackage(pkg)) return
 
         val notification = sbn.notification ?: return
         val extras = notification.extras ?: return
+        if (extras.getBoolean(Notification.EXTRA_IS_GROUP_CONVERSATION, false)) return
 
         val globalSenders = mutableListOf<String>()
         extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.let(globalSenders::add)
@@ -74,6 +74,12 @@ class GpsBullNotificationListener : NotificationListenerService() {
 
         if (candidates.isEmpty()) return
 
+        // Avoid reading SharedPreferences on unrelated WhatsApp chats.
+        val hasCandidateKeywords = candidates.any {
+            it.text.contains("IMEI", ignoreCase = true) && it.text.contains("ICCID", ignoreCase = true)
+        }
+        if (!hasCandidateKeywords) return
+
         val prefs = AppPrefs(applicationContext)
         val pendingImei = prefs.getActivePendingLookupImei()
 
@@ -86,11 +92,13 @@ class GpsBullNotificationListener : NotificationListenerService() {
 
         val sig = "${matched.imei}:${matched.iccid}"
         val now = System.currentTimeMillis()
-        if (GpsBullBotMatcher.isDuplicateWithinWindow(lastSignature, lastCapturedMs, sig, now)) {
-            return
+        synchronized(dedupLock) {
+            if (GpsBullBotMatcher.isDuplicateWithinWindow(lastSignature, lastCapturedMs, sig, now)) {
+                return
+            }
+            lastSignature = sig
+            lastCapturedMs = now
         }
-        lastSignature = sig
-        lastCapturedMs = now
 
         val sourceLabel = matched.sourceLabel
         prefs.savePendingBotBlock(matched.rawBlock, matched.imei, matched.iccid, matched.capturedAtMs, sourceLabel)

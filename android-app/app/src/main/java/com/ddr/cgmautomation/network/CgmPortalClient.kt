@@ -10,6 +10,7 @@ import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
+import java.net.HttpCookie
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -135,21 +136,15 @@ object CgmPortalClient {
 
         for (sc in setCookies) {
             val segments = sc.split(';')
-            val nameVal = segments.firstOrNull()?.trim().orEmpty()
-            val eq = nameVal.indexOf('=')
-            if (eq > 0) {
-                val name = nameVal.substring(0, eq).trim()
-                val value = nameVal.substring(eq + 1).trim()
-                val lowerAttrs = sc.lowercase(Locale.US)
-                val expired = value.isEmpty() ||
-                    lowerAttrs.contains("max-age=0") ||
-                    lowerAttrs.contains("max-age=-") ||
-                    lowerAttrs.contains("1970") ||
-                    lowerAttrs.contains("01-jan-1970")
+            val parsedCookie = runCatching { HttpCookie.parse(sc).firstOrNull() }.getOrNull()
+            if (parsedCookie != null) {
+                val name = parsedCookie.name.trim()
+                val value = parsedCookie.value.orEmpty().trim()
+                val expired = value.isEmpty() || parsedCookie.maxAge == 0L || parsedCookie.hasExpired()
                 if (expired) {
                     inMemorySessionCookies.remove(name)
                 } else if (name.isNotEmpty()) {
-                    inMemorySessionCookies[name] = nameVal
+                    inMemorySessionCookies[name] = "$name=$value"
                 }
             }
             val isRootPath = segments.drop(1).none {
@@ -165,6 +160,71 @@ object CgmPortalClient {
         }
         runCatching { cm?.flush() }
     }
+
+    internal fun cookieNamesForDiagnostics(urlStr: String): String {
+        val merged = LinkedHashMap<String, String>()
+        mergeCookieString(merged, safeGetCookie(BASE_URL))
+        if (urlStr != BASE_URL) {
+            mergeCookieString(merged, safeGetCookie(urlStr))
+        }
+        for ((name, pair) in inMemorySessionCookies) {
+            if (!merged.containsKey(name)) merged[name] = pair
+        }
+        return if (merged.isEmpty()) "none" else merged.keys.joinToString(",")
+    }
+
+    internal fun isLoginRedirectUrl(urlStr: String): Boolean {
+        val loc = urlStr.trim().lowercase(Locale.US)
+        val pathOnly = loc.substringBefore('?').substringBefore('#')
+        return pathOnly.isEmpty() ||
+            pathOnly == "/" ||
+            pathOnly == "https://vtmscgm.gujarat.gov.in" ||
+            pathOnly == "https://vtmscgm.gujarat.gov.in/" ||
+            pathOnly.contains("/login") ||
+            pathOnly.contains("/account/log") ||
+            pathOnly.contains("default.aspx")
+    }
+
+    internal fun parseUnassignedDevicesJson(code: Int, body: String): UnassignedDevicesResult {
+        if (code !in 200..299) {
+            return UnassignedDevicesResult(ok = false, error = "HTTP $code reading device list")
+        }
+        val trimmed = body.trimStart()
+        if (!trimmed.startsWith("[")) {
+            return UnassignedDevicesResult(
+                ok = false,
+                error = "Unexpected device list payload (HTTP $code): ${body.take(120)}"
+            )
+        }
+        return runCatching {
+            val arr = JSONArray(body)
+            val map = LinkedHashMap<String, String>(arr.length())
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val text = obj.optString("Text", "").trim()
+                val valStr = obj.opt("Value")?.toString()?.trim().orEmpty()
+                if (text.isNotEmpty() && valStr.isNotEmpty()) {
+                    map[text] = valStr
+                }
+            }
+            UnassignedDevicesResult(ok = true, imeiToDeviceSrNo = map)
+        }.getOrElse { err ->
+            UnassignedDevicesResult(ok = false, error = err.message ?: "Invalid device list JSON")
+        }
+    }
+
+    internal fun parseDepotMapFromResponse(body: String): DepotMapResult {
+        val parsed = extractDepotMapFromHtml(body)
+        return if (parsed.isNotEmpty()) {
+            cachedDepotMap = parsed
+            DepotMapResult(ok = true, depotMap = parsed)
+        } else {
+            DepotMapResult(ok = true, depotMap = fallbackKnownDepots)
+        }
+    }
+
+    fun getCachedDepotMapOrNull(): Map<String, Pair<String, String>>? =
+        cachedDepotMap.takeIf { it.isNotEmpty() }
 
     fun testPortalReachability(userAgent: String): String {
         return runCatching {
@@ -184,9 +244,13 @@ object CgmPortalClient {
     }
 
     fun pingKeepAlive(userAgent: String): UnassignedDevicesResult =
-        fetchUnassignedDevices(userAgent, retryWithWarmup = false)
+        fetchUnassignedDevices(userAgent, retryWithWarmup = false, isKeepAlive = true)
 
-    fun fetchUnassignedDevices(userAgent: String, retryWithWarmup: Boolean = true): UnassignedDevicesResult {
+    fun fetchUnassignedDevices(
+        userAgent: String,
+        retryWithWarmup: Boolean = true,
+        isKeepAlive: Boolean = false
+    ): UnassignedDevicesResult {
         return runCatching {
             var res = httpRequest(
                 urlStr = VEHICLE_GET_DEVICE_LIST_URL,
@@ -194,7 +258,8 @@ object CgmPortalClient {
                 userAgent = userAgent,
                 referer = VEHICLE_LIST_URL,
                 body = null,
-                ajax = true
+                ajax = true,
+                readTimeoutOverrideMs = if (isKeepAlive) 10_000 else 15_000
             )
             if (res.sessionExpired && retryWithWarmup && res.code != 0) {
                 // Right after DeviceMaster/AddData, warm up the Vehicle Master controller once before declaring expiry.
@@ -225,27 +290,7 @@ object CgmPortalClient {
                     error = res.reason.ifBlank { "Session expired" }
                 )
             }
-            if (res.code !in 200..299) {
-                return@runCatching UnassignedDevicesResult(ok = false, error = "HTTP ${res.code} reading device list")
-            }
-            val trimmed = res.body.trimStart()
-            if (!trimmed.startsWith("[")) {
-                return@runCatching UnassignedDevicesResult(
-                    ok = false,
-                    error = "Unexpected device list payload (HTTP ${res.code}): ${res.body.take(120)}"
-                )
-            }
-            val arr = JSONArray(res.body)
-            val map = LinkedHashMap<String, String>(arr.length())
-            for (i in 0 until arr.length()) {
-                val obj = arr.optJSONObject(i) ?: continue
-                val text = obj.optString("Text", "").trim()
-                val valStr = obj.opt("Value")?.toString()?.trim().orEmpty()
-                if (text.isNotEmpty() && valStr.isNotEmpty()) {
-                    map[text] = valStr
-                }
-            }
-            UnassignedDevicesResult(ok = true, imeiToDeviceSrNo = map)
+            parseUnassignedDevicesJson(res.code, res.body)
         }.getOrElse { err ->
             UnassignedDevicesResult(ok = false, error = err.message ?: "Network error")
         }
@@ -276,13 +321,7 @@ object CgmPortalClient {
             if (res.code !in 200..299) {
                 return@runCatching DepotMapResult(ok = false, error = "HTTP ${res.code} loading district list")
             }
-            val parsed = extractDepotMapFromHtml(res.body)
-            if (parsed.isNotEmpty()) {
-                cachedDepotMap = parsed
-                DepotMapResult(ok = true, depotMap = parsed)
-            } else {
-                DepotMapResult(ok = true, depotMap = fallbackKnownDepots)
-            }
+            parseDepotMapFromResponse(res.body)
         }.getOrElse { err ->
             if (fallbackKnownDepots.isNotEmpty()) {
                 DepotMapResult(ok = true, depotMap = fallbackKnownDepots)
@@ -304,8 +343,8 @@ object CgmPortalClient {
         return null
     }
 
-    fun submitDevice(device: DeviceEntry, userAgent: String): PortalSubmitResult {
-        val form = listOf(
+    internal fun buildDeviceFormEncoded(device: DeviceEntry): String = encodeForm(
+        listOf(
             "sort" to "",
             "group" to "",
             "filter" to "",
@@ -338,15 +377,19 @@ object CgmPortalClient {
             "isvalidated" to "",
             "validity" to ""
         )
+    )
 
+    fun submitDevice(device: DeviceEntry, userAgent: String): PortalSubmitResult {
+        val body = buildDeviceFormEncoded(device)
         return runCatching {
             val res = httpRequest(
                 urlStr = DEVICE_ADD_URL,
                 method = "POST",
                 userAgent = userAgent,
                 referer = DEVICE_LIST_URL,
-                body = encodeForm(form),
-                ajax = true
+                body = body,
+                ajax = true,
+                readTimeoutOverrideMs = 25_000
             )
             if (res.sessionExpired) {
                 return@runCatching PortalSubmitResult(
@@ -366,13 +409,12 @@ object CgmPortalClient {
         }
     }
 
-    fun submitVehicle(
+    internal fun buildVehicleFormEncoded(
         vehicle: VehicleEntry,
         deviceSrNoVal: String,
-        depotId: String,
-        userAgent: String
-    ): PortalSubmitResult {
-        val form = listOf(
+        depotId: String
+    ): String = encodeForm(
+        listOf(
             "sort" to "",
             "group" to "",
             "filter" to "",
@@ -428,15 +470,24 @@ object CgmPortalClient {
             "disabled_by" to "",
             "disabled_on" to ""
         )
+    )
 
+    fun submitVehicle(
+        vehicle: VehicleEntry,
+        deviceSrNoVal: String,
+        depotId: String,
+        userAgent: String
+    ): PortalSubmitResult {
+        val body = buildVehicleFormEncoded(vehicle, deviceSrNoVal, depotId)
         return runCatching {
             val res = httpRequest(
                 urlStr = VEHICLE_ADD_URL,
                 method = "POST",
                 userAgent = userAgent,
                 referer = VEHICLE_LIST_URL,
-                body = encodeForm(form),
-                ajax = true
+                body = body,
+                ajax = true,
+                readTimeoutOverrideMs = 25_000
             )
             if (res.sessionExpired) {
                 return@runCatching PortalSubmitResult(
@@ -510,7 +561,7 @@ object CgmPortalClient {
             ?: html.indexOf("DepotId").takeIf { it >= 0 }
             ?: return emptyMap()
 
-        val sliceEnd = minOf(html.length, markerIdx + 25_000)
+        val sliceEnd = minOf(html.length, markerIdx + 120_000)
         val block = html.substring(markerIdx, sliceEnd)
 
         val pairs = mutableListOf<Pair<String, String>>()
@@ -619,15 +670,7 @@ object CgmPortalClient {
     ): Boolean {
         if (code == 401 || code == 403) return true
         if (code in 300..399) {
-            val loc = location.trim().lowercase(Locale.US)
-            val pathOnly = loc.substringBefore('?').substringBefore('#')
-            return pathOnly.isEmpty() ||
-                pathOnly == "/" ||
-                pathOnly == "https://vtmscgm.gujarat.gov.in" ||
-                pathOnly == "https://vtmscgm.gujarat.gov.in/" ||
-                pathOnly.contains("/login") ||
-                pathOnly.contains("/account/log") ||
-                pathOnly.contains("default.aspx")
+            return isLoginRedirectUrl(location)
         }
         if (code !in 200..299) {
             // Do not misclassify HTTP 4xx/5xx HTML error pages as session expiry.
@@ -658,6 +701,7 @@ object CgmPortalClient {
             override fun createSocket(host: String, port: Int): Socket {
                 val raw = Socket()
                 return try {
+                    raw.soTimeout = 15_000
                     raw.connect(InetSocketAddress(Ipv4TunnelProxy.resolvePreferIpv4(host), port), 8000)
                     delegate.createSocket(raw, host, port, true)
                 } catch (t: Throwable) {
@@ -669,6 +713,7 @@ object CgmPortalClient {
             override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket {
                 val raw = Socket()
                 return try {
+                    raw.soTimeout = 15_000
                     raw.bind(InetSocketAddress(localHost, localPort))
                     raw.connect(InetSocketAddress(Ipv4TunnelProxy.resolvePreferIpv4(host), port), 8000)
                     delegate.createSocket(raw, host, port, true)
@@ -688,6 +733,7 @@ object CgmPortalClient {
     internal fun isAllowedPortalUrl(urlStr: String): Boolean = runCatching {
         val u = URL(urlStr)
         u.protocol.equals("https", ignoreCase = true) &&
+            u.userInfo == null &&
             u.host.equals("vtmscgm.gujarat.gov.in", ignoreCase = true) &&
             (u.port == -1 || u.port == 443)
     }.getOrDefault(false)
@@ -698,7 +744,8 @@ object CgmPortalClient {
         userAgent: String,
         referer: String,
         body: String?,
-        ajax: Boolean
+        ajax: Boolean,
+        readTimeoutOverrideMs: Int = 15_000
     ): HttpRes = synchronized(sessionLock) {
         require(isAllowedPortalUrl(urlStr)) { "Blocked non-portal URL: $urlStr" }
         val cookie = buildCookieHeader(urlStr)
@@ -717,13 +764,16 @@ object CgmPortalClient {
             requestMethod = method
             instanceFollowRedirects = false
             connectTimeout = 8000
-            readTimeout = 15000
+            readTimeout = readTimeoutOverrideMs
             if (cookie.isNotBlank()) {
                 setRequestProperty("Cookie", cookie)
             }
             setRequestProperty("User-Agent", userAgent)
             setRequestProperty("Referer", referer)
-            setRequestProperty("Origin", "https://vtmscgm.gujarat.gov.in")
+            setRequestProperty("Accept-Language", "en-IN,en;q=0.9")
+            if (method.equals("POST", ignoreCase = true)) {
+                setRequestProperty("Origin", "https://vtmscgm.gujarat.gov.in")
+            }
             setRequestProperty("Accept", if (ajax) "application/json, text/javascript, */*; q=0.01" else "text/html,*/*")
             if (ajax) {
                 setRequestProperty("X-Requested-With", "XMLHttpRequest")
@@ -748,7 +798,12 @@ object CgmPortalClient {
 
             if (code in 300..399 || code == 401 || code == 403) {
                 val expired = classifySessionExpired(code, location, "", ajax)
-                val detail = if (location.isNotBlank()) "HTTP $code -> $location" else "HTTP $code"
+                val cookiesMeta = cookieNamesForDiagnostics(urlStr)
+                val detail = if (location.isNotBlank()) {
+                    "HTTP $code -> $location (cookies: $cookiesMeta)"
+                } else {
+                    "HTTP $code (cookies: $cookiesMeta)"
+                }
                 return@synchronized HttpRes(code, "", sessionExpired = expired, location = location, reason = detail)
             }
 
@@ -760,7 +815,7 @@ object CgmPortalClient {
             }
             val expired = classifySessionExpired(code, location, text, ajax)
             val reason = if (expired) {
-                "HTTP $code login HTML on ${URL(urlStr).path}"
+                "HTTP $code login HTML on ${URL(urlStr).path} (cookies: ${cookieNamesForDiagnostics(urlStr)})"
             } else if (code !in 200..299) {
                 "HTTP $code on ${URL(urlStr).path}"
             } else {

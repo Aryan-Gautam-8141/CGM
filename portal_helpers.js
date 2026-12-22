@@ -95,6 +95,9 @@ async function ensureLoggedInAndAt(page, targetUrl, targetFragment) {
 
   let navigatedAfterLogin = afterGoto.atTarget;
   while (true) {
+    if (page.isClosed()) {
+      throw new Error("Browser window was closed while waiting for login.");
+    }
     const snap = await isGridReady();
     if (snap.atTarget && snap.hasGrid) {
       break;
@@ -135,6 +138,7 @@ async function fillAndVerifyDeviceModal(page, device) {
         !!m &&
         m.dataSource.data().length > 0 &&
         !!t &&
+        t.dataSource.data().length > 0 &&
         !!sp1 &&
         sp1.dataSource.data().length > 0 &&
         !!sp2 &&
@@ -178,7 +182,7 @@ async function fillAndVerifyDeviceModal(page, device) {
     setText("#DeviceSIMNumber1", cfg.esim2Number);
     setDrop("#ServiceProviderId1", cfg.esim2ProviderValue, cfg.esim2ProviderName);
 
-    const grid = $(".k-grid[data-role='grid']").first().data("kendoGrid");
+    const grid = $("#devicemasters_grid").data("kendoGrid") || $(".k-grid[data-role='grid']").first().data("kendoGrid");
     const model = grid && grid.editable && grid.editable.options ? grid.editable.options.model : null;
     if (model && typeof model.set === "function") {
       model.set("Device_Id", cfg.imei);
@@ -236,11 +240,23 @@ async function openVehicleModalAndPrefill(page, imei, cfg) {
         return false;
       }
       const depot = $("#DepotId").data("kendoDropDownList");
+      const busType = $("#BusTypeID").data("kendoDropDownList");
+      const maker = $("#MakerId").data("kendoDropDownList");
+      const fuel = $("#Fule_type_id").data("kendoDropDownList");
+      const svc = $("#ServiceTypeId").data("kendoDropDownList");
       return (
         $("#VehicleRegNo").is(":visible") &&
         !!$("#DeviceSrNo").data("kendoComboBox") &&
         !!depot &&
-        depot.dataSource.data().length > 0
+        depot.dataSource.data().length > 0 &&
+        !!busType &&
+        busType.dataSource.data().length > 0 &&
+        !!maker &&
+        maker.dataSource.data().length > 0 &&
+        !!fuel &&
+        fuel.dataSource.data().length > 0 &&
+        !!svc &&
+        svc.dataSource.data().length > 0
       );
     },
     { timeout: 20000, polling: 60 }
@@ -265,7 +281,11 @@ async function openVehicleModalAndPrefill(page, imei, cfg) {
     };
 
     if (combo.dataSource.data().length === 0) {
-      await combo.dataSource.read();
+      try {
+        await combo.dataSource.read();
+      } catch (e) {
+        throw new Error(`Failed to load Device Id dropdown: ${(e && e.message) || e}`);
+      }
     }
     const devMatch = findDevice();
     if (!devMatch) {
@@ -275,7 +295,11 @@ async function openVehicleModalAndPrefill(page, imei, cfg) {
     combo.select(devMatch.idx);
     combo.trigger("change");
     $("#DeviceSrNo").trigger("change");
-    $(`input[name="${combo.element.attr("name")}_input"]`).val(p.imei).trigger("change").trigger("blur");
+    if (combo.input && combo.input.length) {
+      combo.input.val(p.imei).trigger("change").trigger("blur");
+    } else if (combo.element.attr("name")) {
+      $(`input[name="${combo.element.attr("name")}_input"]`).val(p.imei).trigger("change").trigger("blur");
+    }
 
     const setDrop = (sel, val, expectedLabel) => {
       const dd = $(sel).data("kendoDropDownList");
@@ -311,7 +335,7 @@ async function openVehicleModalAndPrefill(page, imei, cfg) {
     setDate("#InstallDate", installDt, p.installDate);
     setDate("#WarrantyEndDate", warrantyDt, p.warrantyEndDate);
 
-    const grid = $(".k-grid[data-role='grid']").first().data("kendoGrid");
+    const grid = $("#bus").data("kendoGrid") || $(".k-grid[data-role='grid']").first().data("kendoGrid");
     const model = grid && grid.editable && grid.editable.options ? grid.editable.options.model : null;
     if (model && typeof model.set === "function") {
       model.set("DeviceSrNo", Number(devMatch.val));
@@ -426,9 +450,14 @@ async function fillAndVerifyVehicleModal(page, vehicle) {
 
 async function submitOpenModal(page) {
   let alertMessage = "";
+  const isDevicePage = page.url().toLowerCase().includes("/devicemaster/");
   const dialogHandler = async (dialog) => {
     alertMessage = dialog.message();
-    await dialog.accept();
+    try {
+      await dialog.accept();
+    } catch {
+      // Dialog may already be dismissed if page navigated or closed.
+    }
   };
   page.on("dialog", dialogHandler);
 
@@ -516,7 +545,16 @@ async function submitOpenModal(page) {
     }
 
     const code = submitState?.dataCode;
-    const isDevicePage = page.url().toLowerCase().includes("/devicemaster/");
+    const postUrl = page.url().toLowerCase();
+    const redirectedToLogin =
+      !postUrl.includes("/devicemaster/") &&
+      !postUrl.includes("/vehiclemaster/") &&
+      (postUrl.endsWith("vtmscgm.gujarat.gov.in/") || postUrl.includes("/login"));
+    if (redirectedToLogin) {
+      const err = new Error("Session expired during submit — please log in again.");
+      err.code = "SESSION_EXPIRED";
+      throw err;
+    }
     if (submitState?.httpError || (submitState?.errors && submitState.errors !== "null")) {
       throw new Error(`Server error: ${submitState.httpError || submitState.errors}`);
     }
@@ -541,17 +579,19 @@ async function submitOpenModal(page) {
     }
 
     if (!closed && code !== "1") {
-      const serverErrors = await page.evaluate(() => {
-        const $ = window.jQuery;
-        const msgs = [];
-        $(
-          ".k-edit-form-container .validation-summary-errors li, .k-edit-form-container .field-validation-error, .k-edit-form-container .k-tooltip-validation"
-        ).each((_, el) => {
-          const t = $(el).text().trim();
-          if (t) msgs.push(t);
-        });
-        return msgs;
-      });
+      const serverErrors = await page
+        .evaluate(() => {
+          const $ = window.jQuery;
+          const msgs = [];
+          $(
+            ".k-edit-form-container .validation-summary-errors li, .k-edit-form-container .field-validation-error, .k-edit-form-container .k-tooltip-validation"
+          ).each((_, el) => {
+            const t = $(el).text().trim();
+            if (t) msgs.push(t);
+          });
+          return msgs;
+        })
+        .catch(() => []);
       throw new Error(
         `Submit did not close modal. Alert="${alertMessage}", State=${JSON.stringify(submitState)}, Errors=${JSON.stringify(serverErrors)}`
       );
@@ -571,12 +611,19 @@ async function cancelOpenModal(page) {
   }
 }
 
+function sanitizeCsvCell(value) {
+  let str = String(value ?? "");
+  if (/^[=+\-@\t\r]/.test(str)) {
+    str = "'" + str;
+  }
+  return `"${str.replace(/"/g, '""')}"`;
+}
+
 function appendCsv(filePath, headers, values) {
   if (!fs.existsSync(filePath)) {
-    fs.writeFileSync(filePath, headers.join(",") + "\n", "utf8");
+    fs.writeFileSync(filePath, headers.map(sanitizeCsvCell).join(",") + "\n", "utf8");
   }
-  const safe = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
-  fs.appendFileSync(filePath, values.map(safe).join(",") + "\n", "utf8");
+  fs.appendFileSync(filePath, values.map(sanitizeCsvCell).join(",") + "\n", "utf8");
 }
 
 module.exports = {
@@ -593,5 +640,6 @@ module.exports = {
   fillAndVerifyVehicleModal,
   submitOpenModal,
   cancelOpenModal,
+  sanitizeCsvCell,
   appendCsv,
 };

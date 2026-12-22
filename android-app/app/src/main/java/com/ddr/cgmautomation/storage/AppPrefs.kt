@@ -29,8 +29,7 @@ class AppPrefs(context: Context) {
         get() = readToken()
         set(value) = saveToken(value.trim())
 
-    @Synchronized
-    private fun readToken(): String {
+    private fun readToken(): String = synchronized(prefsLock) {
         inMemoryToken?.let { return it }
 
         val encrypted = prefs.getString(KEY_TOKEN_ENC, null)
@@ -50,8 +49,7 @@ class AppPrefs(context: Context) {
         return ""
     }
 
-    @Synchronized
-    private fun saveToken(token: String) {
+    private fun saveToken(token: String) = synchronized(prefsLock) {
         inMemoryToken = token
         if (token.isEmpty()) {
             prefs.edit().remove(KEY_TOKEN_ENC).remove(KEY_TOKEN_LEGACY).apply()
@@ -104,8 +102,7 @@ class AppPrefs(context: Context) {
         String(cipher.doFinal(ct), Charsets.UTF_8)
     }.getOrNull()
 
-    @Synchronized
-    fun appendLog(kind: String, subject: String, status: String, detail: String) {
+    fun appendLog(kind: String, subject: String, status: String, detail: String) = synchronized(prefsLock) {
         val arr = getLogsArray()
         val time = SimpleDateFormat("dd/MM HH:mm:ss", Locale.US).format(Date())
         val entry = JSONObject().apply {
@@ -125,8 +122,7 @@ class AppPrefs(context: Context) {
         prefs.edit().putString(KEY_AUDIT_LOGS, updated.toString()).apply()
     }
 
-    @Synchronized
-    fun formatLogsText(): String {
+    fun formatLogsText(): String = synchronized(prefsLock) {
         val arr = getLogsArray()
         if (arr.length() == 0) return "No entries yet."
         val sb = StringBuilder()
@@ -142,42 +138,37 @@ class AppPrefs(context: Context) {
         return sb.toString().trimEnd().ifEmpty { "No entries yet." }
     }
 
-    @Synchronized
-    fun clearLogs() {
+    fun clearLogs() = synchronized(prefsLock) {
         prefs.edit().remove(KEY_AUDIT_LOGS).apply()
     }
 
-    @Synchronized
-    fun setPendingLookupImei(imei: String, nowMs: Long = System.currentTimeMillis()) {
+    fun setPendingLookupImei(imei: String, nowMs: Long = System.currentTimeMillis()) = synchronized(prefsLock) {
         prefs.edit()
             .putString(KEY_PENDING_LOOKUP_IMEI, imei.trim())
             .putLong(KEY_PENDING_LOOKUP_AT, nowMs)
             .apply()
     }
 
-    @Synchronized
-    fun getActivePendingLookupImei(nowMs: Long = System.currentTimeMillis()): String {
+    fun getActivePendingLookupImei(nowMs: Long = System.currentTimeMillis()): String = synchronized(prefsLock) {
         val imei = prefs.getString(KEY_PENDING_LOOKUP_IMEI, "").orEmpty().trim()
         val at = prefs.getLong(KEY_PENDING_LOOKUP_AT, 0L)
         if (imei.isEmpty() || at <= 0L || (nowMs - at) > PENDING_LOOKUP_TTL_MS) {
-            return ""
+            return@synchronized ""
         }
-        return imei
+        imei
     }
 
-    @Synchronized
-    fun clearPendingLookupImei() {
+    fun clearPendingLookupImei() = synchronized(prefsLock) {
         prefs.edit().remove(KEY_PENDING_LOOKUP_IMEI).remove(KEY_PENDING_LOOKUP_AT).apply()
     }
 
-    @Synchronized
     fun savePendingBotBlock(
         rawBlock: String,
         imei: String,
         iccid: String,
         capturedAtMs: Long,
         sourceLabel: String = "WhatsApp Business"
-    ) {
+    ) = synchronized(prefsLock) {
         prefs.edit()
             .putString(KEY_BOT_RAW_BLOCK, rawBlock.take(50_000))
             .putString(KEY_BOT_IMEI, imei.take(30))
@@ -187,8 +178,7 @@ class AppPrefs(context: Context) {
             .apply()
     }
 
-    @Synchronized
-    fun consumePendingBotBlock(nowMs: Long = System.currentTimeMillis()): Triple<String, String, String>? {
+    fun consumePendingBotBlock(nowMs: Long = System.currentTimeMillis()): Triple<String, String, String>? = synchronized(prefsLock) {
         val raw = prefs.getString(KEY_BOT_RAW_BLOCK, null)
         val imei = prefs.getString(KEY_BOT_IMEI, "").orEmpty()
         val source = prefs.getString(KEY_BOT_SOURCE, "WhatsApp Business").orEmpty().ifBlank { "WhatsApp Business" }
@@ -201,9 +191,9 @@ class AppPrefs(context: Context) {
             .remove(KEY_BOT_CAPTURED_AT)
             .apply()
         if (raw.isNullOrBlank() || at <= 0L || (nowMs - at) > BOT_CAPTURE_TTL_MS) {
-            return null
+            return@synchronized null
         }
-        return Triple(raw, imei, source)
+        Triple(raw, imei, source)
     }
 
     private fun getLogsArray(): JSONArray {
@@ -212,6 +202,7 @@ class AppPrefs(context: Context) {
     }
 
     companion object {
+        private val prefsLock = Any()
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val TOKEN_KEY_ALIAS = "cgm_github_token_key"
         private const val AES_GCM_TRANSFORMATION = "AES/GCM/NoPadding"

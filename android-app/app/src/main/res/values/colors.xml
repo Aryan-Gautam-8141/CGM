@@ -2,7 +2,6 @@
     <!-- CGM VTMS Portal (slate + bronze emblem palette from login-modern.css) -->
     <color name="cgm_toolbar">#161E27</color>
     <color name="cgm_primary">#8A6834</color>
-    <color name="cgm_primary_dark">#6F5328</color>
     <color name="cgm_primary_light">#A8834B</color>
     <color name="cgm_gold_accent">#D2B27C</color>
     <color name="cgm_on_primary">#FFFFFF</color>
