@@ -432,5 +432,20 @@ class GpsBullParserTest {
         val padding = " ".repeat(30_000)
         val bigDepotHtml = """<script>jQuery("#DepotId").kendoDropDownList({"dataSource":[$padding{"Text":"BHARUCH","Value":"135"}]})</script>"""
         assertEquals("135" to "BHARUCH", CgmPortalClient.extractDepotMapFromHtml(bigDepotHtml)["EXACT:BHARUCH"])
+
+        // Authenticated pages containing hidden password modal must NOT be classified as session expired
+        val authHtmlWithPasswordModal = """
+            <html><body>
+              <a href="/DeviceMaster/ViewDeviceList">Devices</a>
+              <div id="changePwd"><input type="password" /></div>
+            </body></html>
+        """.trimIndent()
+        assertFalse(CgmPortalClient.classifySessionExpired(200, "", authHtmlWithPasswordModal, ajax = false))
+        assertFalse(CgmPortalClient.classifySessionExpired(200, "", authHtmlWithPasswordModal, ajax = true))
+
+        // DOM depot JSON array caching
+        val cached = CgmPortalClient.cacheDepotJsonArray("""[{"Text":"SURAT","Value":"136"}]""")
+        assertEquals("136" to "SURAT", cached["EXACT:SURAT"])
+        CgmPortalClient.clearSessionCaches()
     }
 }

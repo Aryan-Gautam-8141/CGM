@@ -5,20 +5,48 @@ import org.json.JSONObject
 
 object PortalScripts {
     const val BASE_URL = "https://vtmscgm.gujarat.gov.in/"
+    const val DASHBOARD_URL = "https://vtmscgm.gujarat.gov.in/Dashboard/FleetOverview"
     const val DEVICE_MASTER_URL = "https://vtmscgm.gujarat.gov.in/DeviceMaster/ViewDeviceList"
     const val VEHICLE_MASTER_URL = "https://vtmscgm.gujarat.gov.in/VehicleMaster/ViewVehicleMasterList"
 
     fun checkLoginStateJs(): String = """
         (function() {
             var url = (window.location.href || '').toLowerCase();
-            var hasLogin = !!document.querySelector('input[type="password"], #txtCaptcha, #CaptchaCode, #btnlogin, #CaptchaInputText, img[src*="Captcha"]');
             var hasLoggedInMenu = !!document.querySelector('a[href*="DeviceMaster"], a[href*="VehicleMaster"], a[href*="Logout"], a[href*="LogOff"]');
+            var hasCaptchaOrLoginBtn = !!document.querySelector('#txtCaptcha, #CaptchaCode, #btnlogin, #CaptchaInputText, img[src*="Captcha"]');
+            var hasPassword = !!document.querySelector('input[type="password"]');
+            var hasLogin = !hasLoggedInMenu && (hasCaptchaOrLoginBtn || hasPassword);
+            var loggedIn = !hasLogin && (hasLoggedInMenu || url.indexOf('/dashboard') >= 0 || url.indexOf('/devicemaster/') >= 0 || url.indexOf('/vehiclemaster/') >= 0);
             return JSON.stringify({
                 url: url,
                 hasLogin: hasLogin,
                 hasLoggedInMenu: hasLoggedInMenu,
-                loggedIn: !hasLogin && (hasLoggedInMenu || url.indexOf('/dashboard') >= 0 || url.indexOf('/devicemaster/') >= 0 || url.indexOf('/vehiclemaster/') >= 0)
+                loggedIn: loggedIn
             });
+        })();
+    """.trimIndent()
+
+    fun extractDepotPairsFromDomJs(): String = """
+        (function() {
+            try {
+                var $ = window.jQuery;
+                if (!$) return null;
+                var dd = $('#DepotId').data('kendoDropDownList');
+                if (!dd || !dd.dataSource) return null;
+                var data = dd.dataSource.data();
+                if (!data || !data.length) return null;
+                var tf = (dd.options && dd.options.dataTextField) || 'Text';
+                var vf = (dd.options && dd.options.dataValueField) || 'Value';
+                var out = [];
+                for (var i = 0; i < data.length; i++) {
+                    var t = String((data[i][tf] !== undefined && data[i][tf] !== null) ? data[i][tf] : '').trim();
+                    var v = String((data[i][vf] !== undefined && data[i][vf] !== null) ? data[i][vf] : '').trim();
+                    if (t && v) out.push({ Text: t, Value: v });
+                }
+                return out.length ? JSON.stringify(out) : null;
+            } catch (e) {
+                return null;
+            }
         })();
     """.trimIndent()
 
@@ -72,7 +100,7 @@ object PortalScripts {
                                 status: res.status,
                                 url: res.url || '',
                                 redirected: !!res.redirected,
-                                body: txt.slice(0, 200000)
+                                body: txt.slice(0, 1000000)
                             });
                         });
                     })

@@ -223,8 +223,28 @@ object CgmPortalClient {
         }
     }
 
+    fun defaultKnownDepots(): Map<String, Pair<String, String>> = fallbackKnownDepots
+
     fun getCachedDepotMapOrNull(): Map<String, Pair<String, String>>? =
         cachedDepotMap.takeIf { it.isNotEmpty() }
+
+    internal fun cacheDepotJsonArray(jsonStr: String): Map<String, Pair<String, String>> {
+        val arr = runCatching { JSONArray(jsonStr) }.getOrNull() ?: return emptyMap()
+        val pairs = mutableListOf<Pair<String, String>>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val t = obj.optString("Text", "").trim()
+            val v = obj.opt("Value")?.toString()?.trim().orEmpty()
+            if (t.isNotEmpty() && v.isNotEmpty()) {
+                pairs.add(v to t)
+            }
+        }
+        return if (pairs.isEmpty()) {
+            emptyMap()
+        } else {
+            buildLookupMap(pairs).also { cachedDepotMap = it }
+        }
+    }
 
     fun testPortalReachability(userAgent: String): String {
         return runCatching {
@@ -676,6 +696,16 @@ object CgmPortalClient {
             // Do not misclassify HTTP 4xx/5xx HTML error pages as session expiry.
             return false
         }
+        // Authenticated portal views (e.g., Dashboard / DeviceMaster / VehicleMaster) may include
+        // hidden change-password modals or script comments; never treat them as login pages.
+        val hasAuthenticatedMarker = body.contains("DeviceMaster/ViewDeviceList", ignoreCase = true) ||
+            body.contains("VehicleMaster/ViewVehicleMasterList", ignoreCase = true) ||
+            body.contains("kendoDropDownList", ignoreCase = true) ||
+            body.contains("id=\"DepotId\"", ignoreCase = true) ||
+            body.contains("id=\"BusTypeID\"", ignoreCase = true) ||
+            body.contains("LogOff", ignoreCase = true) ||
+            body.contains("Logout", ignoreCase = true)
+        if (hasAuthenticatedMarker) return false
         val hasLoginMarker = body.contains("txtCaptcha", ignoreCase = true) ||
             body.contains("CaptchaInputText", ignoreCase = true) ||
             body.contains("CaptchaCode", ignoreCase = true) ||
