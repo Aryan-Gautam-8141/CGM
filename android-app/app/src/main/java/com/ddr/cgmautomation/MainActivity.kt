@@ -2,7 +2,6 @@ package com.ddr.cgmautomation
 
 import android.Manifest
 import android.annotation.SuppressLint
-import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -20,7 +19,9 @@ import android.provider.Settings
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.LayoutInflater
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.inputmethod.InputMethodManager
 import android.webkit.ClientCertRequest
@@ -42,7 +43,6 @@ import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
-import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
@@ -79,6 +79,7 @@ import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.abs
 
 class MainActivity : AppCompatActivity() {
 
@@ -126,12 +127,13 @@ class MainActivity : AppCompatActivity() {
     private var networkRequestInFlight: Boolean = false
 
     private val persistentAlertItems: MutableList<String> = mutableListOf()
-    private var persistentNotifCounter: Int = 0
+    private val hideAlertBannerRunnable = Runnable { dismissTopAlertBanner() }
     private var hasAutoCheckedUpdate: Boolean = false
     private var hasShownAutoUpdateDialog: Boolean = false
 
     companion object {
-        private const val ALERT_CHANNEL_ID = "cgm_already_added_alerts"
+        private const val LEGACY_ALERT_CHANNEL_ID = "cgm_already_added_alerts"
+        private const val ALERT_BANNER_TIMEOUT_MS = 4_000L
         private const val REQ_POST_NOTIFICATIONS = 1001
         private const val KEEP_ALIVE_INTERVAL_MS = 3L * 60L * 1000L
         private const val KEEP_ALIVE_RESUME_THRESHOLD_MS = 90L * 1000L
@@ -143,7 +145,7 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
-        ensureAlertNotificationChannel()
+        clearLegacyAlreadyAddedNotifications()
         requestNotificationPermissionIfNeeded()
 
         ViewCompat.setOnApplyWindowInsetsListener(binding.root) { v, insets ->
@@ -882,6 +884,8 @@ class MainActivity : AppCompatActivity() {
         binding.switchAutoSubmit.setOnCheckedChangeListener { _, isChecked ->
             prefs.autoSubmit = isChecked
         }
+
+        setupSwipeToDismissAlertBanner()
 
         binding.btnOpenLoginBrowser.setOnClickListener {
             binding.bottomNav.selectedItemId = R.id.nav_browser
@@ -1773,8 +1777,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun getAppVersionName(): String {
         return runCatching {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.9.1"
-        }.getOrDefault("2.9.1")
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.9.2"
+        }.getOrDefault("2.9.2")
     }
 
     private fun checkForUpdatesAutomatically() {
@@ -1958,16 +1962,15 @@ class MainActivity : AppCompatActivity() {
         binding.tvAuditLogs.text = prefs.formatLogsText()
     }
 
-    private fun ensureAlertNotificationChannel() {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-        val channel = NotificationChannel(
-            ALERT_CHANNEL_ID,
-            "Already Added Alerts",
-            NotificationManager.IMPORTANCE_HIGH
-        ).apply {
-            description = "Persistent notifications when a device or vehicle is already registered in CGM."
+    private fun clearLegacyAlreadyAddedNotifications() {
+        runCatching {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            val nmc = NotificationManagerCompat.from(this)
+            for (id in 2001..2010) {
+                nmc.cancel(id)
+            }
+            nm?.deleteNotificationChannel(LEGACY_ALERT_CHANNEL_ID)
         }
-        nm.createNotificationChannel(channel)
     }
 
     private fun requestNotificationPermissionIfNeeded() {
@@ -1976,6 +1979,74 @@ class MainActivity : AppCompatActivity() {
                 ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_POST_NOTIFICATIONS)
             }
         }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun setupSwipeToDismissAlertBanner() {
+        val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
+        var downX = 0f
+        var dragging = false
+        binding.persistentAlertBanner.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = event.rawX
+                    dragging = false
+                    v.animate().cancel()
+                    handler.removeCallbacks(hideAlertBannerRunnable)
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - downX
+                    if (!dragging && abs(dx) > touchSlop) {
+                        dragging = true
+                        v.parent?.requestDisallowInterceptTouchEvent(true)
+                    }
+                    if (dragging) {
+                        val width = v.width.coerceAtLeast(1).toFloat()
+                        v.translationX = dx
+                        v.alpha = (1f - abs(dx) / (width * 0.8f)).coerceIn(0f, 1f)
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    v.parent?.requestDisallowInterceptTouchEvent(false)
+                    val dx = event.rawX - downX
+                    val width = v.width.coerceAtLeast(1).toFloat()
+                    if (dragging && abs(dx) > width * 0.25f) {
+                        val targetX = if (dx >= 0f) width else -width
+                        v.animate()
+                            .translationX(targetX)
+                            .alpha(0f)
+                            .setDuration(180L)
+                            .withEndAction { dismissTopAlertBanner() }
+                            .start()
+                    } else {
+                        if (!dragging && event.actionMasked == MotionEvent.ACTION_UP) {
+                            v.performClick()
+                        }
+                        v.animate()
+                            .translationX(0f)
+                            .alpha(1f)
+                            .setDuration(150L)
+                            .start()
+                        handler.removeCallbacks(hideAlertBannerRunnable)
+                        handler.postDelayed(hideAlertBannerRunnable, ALERT_BANNER_TIMEOUT_MS)
+                    }
+                    dragging = false
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    private fun dismissTopAlertBanner() {
+        handler.removeCallbacks(hideAlertBannerRunnable)
+        binding.persistentAlertBanner.animate().cancel()
+        binding.persistentAlertBanner.visibility = View.GONE
+        binding.persistentAlertBanner.translationX = 0f
+        binding.persistentAlertBanner.alpha = 1f
+        persistentAlertItems.clear()
     }
 
     private fun showPersistentAlreadyAddedBanner(title: String, detail: String) {
@@ -1988,30 +2059,17 @@ class MainActivity : AppCompatActivity() {
             persistentAlertItems.subList(10, persistentAlertItems.size).clear()
         }
         binding.tvPersistentAlertTitle.text = if (persistentAlertItems.size == 1) {
-            "Notice: Already Added in CGM"
+            "Notice: Already Added in CGM (swipe to dismiss)"
         } else {
-            "Notices: Already Added in CGM (${persistentAlertItems.size})"
+            "Notices: Already Added in CGM (${persistentAlertItems.size}) — swipe to dismiss"
         }
         binding.tvPersistentAlertBody.text = persistentAlertItems.joinToString("\n")
+        handler.removeCallbacks(hideAlertBannerRunnable)
+        binding.persistentAlertBanner.animate().cancel()
+        binding.persistentAlertBanner.translationX = 0f
+        binding.persistentAlertBanner.alpha = 1f
         binding.persistentAlertBanner.visibility = View.VISIBLE
-
-        val canNotify = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
-        if (canNotify) {
-            runCatching {
-                val notifId = 2001 + (persistentNotifCounter++ % 10)
-                val notification = NotificationCompat.Builder(this, ALERT_CHANNEL_ID)
-                    .setSmallIcon(android.R.drawable.stat_sys_warning)
-                    .setContentTitle(title)
-                    .setContentText(detail)
-                    .setStyle(NotificationCompat.BigTextStyle().bigText(detail))
-                    .setPriority(NotificationCompat.PRIORITY_HIGH)
-                    .setOngoing(true)
-                    .setAutoCancel(false)
-                    .build()
-                NotificationManagerCompat.from(this).notify(notifId, notification)
-            }
-        }
+        handler.postDelayed(hideAlertBannerRunnable, ALERT_BANNER_TIMEOUT_MS)
     }
 
     private fun isUiAlive(): Boolean = !isActivityClosing && !isFinishing && !isDestroyed
