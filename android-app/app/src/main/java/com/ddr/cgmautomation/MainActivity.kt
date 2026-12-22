@@ -166,12 +166,88 @@ class MainActivity : AppCompatActivity() {
     }
 
     private val fetchSeq = AtomicInteger(1)
+
+    @Volatile
+    private var silentNavLatch: java.util.concurrent.CountDownLatch? = null
+    @Volatile
+    private var silentNavResultUrl: String = ""
+    @Volatile
+    private var silentNavError: String = ""
+
+    private enum class PageEnsureStatus {
+        READY,
+        SESSION_EXPIRED,
+        ERROR
+    }
+
+    private data class PageEnsureResult(
+        val status: PageEnsureStatus,
+        val message: String = ""
+    )
+
+    private fun ensureWebViewAtPortalPage(targetUrl: String, requiredPathFragment: String, timeoutMs: Long = 18_000L): PageEnsureResult {
+        val checkLatch = java.util.concurrent.CountDownLatch(1)
+        var alreadyAtPage = false
+        var hasWv = false
+        handler.post {
+            val wv = activeWebView
+            if (isUiAlive() && wv != null) {
+                hasWv = true
+                val cur = runCatching { wv.url }.getOrNull().orEmpty().lowercase(Locale.US)
+                if (cur.contains(requiredPathFragment.lowercase(Locale.US))) {
+                    alreadyAtPage = true
+                }
+            }
+            checkLatch.countDown()
+        }
+        checkLatch.await(2, TimeUnit.SECONDS)
+        if (!hasWv) return PageEnsureResult(PageEnsureStatus.ERROR, "Portal browser not ready.")
+        if (alreadyAtPage) return PageEnsureResult(PageEnsureStatus.READY)
+
+        val navLatch = java.util.concurrent.CountDownLatch(1)
+        silentNavResultUrl = ""
+        silentNavError = ""
+        silentNavLatch = navLatch
+        handler.post {
+            val wv = activeWebView
+            if (!isUiAlive() || wv == null) {
+                silentNavError = "Portal browser closed."
+                silentNavLatch = null
+                navLatch.countDown()
+                return@post
+            }
+            runCatching { wv.loadUrl(targetUrl) }.onFailure { err ->
+                silentNavError = err.message ?: "Failed to load $requiredPathFragment"
+                silentNavLatch = null
+                navLatch.countDown()
+            }
+        }
+        val finished = navLatch.await(timeoutMs, TimeUnit.MILLISECONDS)
+        silentNavLatch = null
+        if (!finished) {
+            return PageEnsureResult(PageEnsureStatus.ERROR, "Timed out opening $requiredPathFragment")
+        }
+        if (silentNavError.isNotEmpty()) {
+            return PageEnsureResult(PageEnsureStatus.ERROR, silentNavError)
+        }
+        val landed = silentNavResultUrl.lowercase(Locale.US)
+        return when {
+            landed.contains(requiredPathFragment.lowercase(Locale.US)) -> PageEnsureResult(PageEnsureStatus.READY)
+            CgmPortalClient.isLoginRedirectUrl(landed) -> PageEnsureResult(
+                PageEnsureStatus.SESSION_EXPIRED,
+                "Redirected to login ($landed)"
+            )
+            else -> PageEnsureResult(PageEnsureStatus.ERROR, "Unexpected page loaded: $landed")
+        }
+    }
+
     private data class WebFetchRes(
         val available: Boolean,
         val ajax: Boolean = true,
         val status: Int = 0,
         val finalUrl: String = "",
         val redirected: Boolean = false,
+        val referer: String = "",
         val body: String = "",
         val error: String = ""
     ) {
@@ -251,6 +327,7 @@ class MainActivity : AppCompatActivity() {
                         status = json.optInt("status", 0),
                         finalUrl = json.optString("url", ""),
                         redirected = json.optBoolean("redirected", false),
+                        referer = json.optString("referer", ""),
                         body = json.optString("body", ""),
                         error = json.optString("error", "")
                     )
@@ -260,31 +337,59 @@ class MainActivity : AppCompatActivity() {
         return WebFetchRes(available = true, ajax = ajax, status = 0, error = "WebView portal request timed out.")
     }
 
-    private fun fetchUnassignedDevicesUnified(afterDeviceSubmit: Boolean = false): com.ddr.cgmautomation.network.UnassignedDevicesResult {
+    private fun formatWebFetchError(prefix: String, res: WebFetchRes): String {
+        val snippet = CgmPortalClient.summarizeHttpErrorBody(res.body)
+        val refPart = if (res.referer.isNotBlank()) " [from ${shortUrl(res.referer)}]" else ""
+        return if (snippet.isNotEmpty()) {
+            "$prefix (HTTP ${res.status}$refPart): $snippet"
+        } else {
+            "$prefix (HTTP ${res.status}$refPart)"
+        }
+    }
+
+    private fun fetchUnassignedDevicesUnified(
+        afterDeviceSubmit: Boolean = false,
+        ensureVehiclePage: Boolean = false
+    ): com.ddr.cgmautomation.network.UnassignedDevicesResult {
+        if (ensureVehiclePage) {
+            if (afterDeviceSubmit) {
+                runCatching { Thread.sleep(300L) }
+            }
+            val nav = ensureWebViewAtPortalPage(
+                PortalScripts.VEHICLE_MASTER_URL,
+                "/vehiclemaster/viewvehiclemasterlist"
+            )
+            if (nav.status == PageEnsureStatus.SESSION_EXPIRED) {
+                return com.ddr.cgmautomation.network.UnassignedDevicesResult(
+                    ok = false,
+                    sessionExpired = true,
+                    error = nav.message
+                )
+            }
+        }
         val wvRes = webViewSameOriginFetch("/VehicleMaster/GetDeviceIdList", "GET", null, ajax = true)
         if (wvRes.available && wvRes.status > 0) {
             if (!wvRes.sessionExpired) {
                 return CgmPortalClient.parseUnassignedDevicesJson(wvRes.status, wvRes.body)
             }
-            // Retry once after warming up /VehicleMaster/ViewVehicleMasterList inside WebView
-            // (with a short pause right after DeviceMaster/AddData).
-            if (afterDeviceSubmit) {
-                runCatching { Thread.sleep(600L) }
-            }
-            val warm = webViewSameOriginFetch("/VehicleMaster/ViewVehicleMasterList", "GET", null, ajax = false)
-            if (warm.available && warm.status in 200..299 && !warm.sessionExpired) {
-                CgmPortalClient.parseDepotMapFromResponse(warm.body)
-                val retry = webViewSameOriginFetch("/VehicleMaster/GetDeviceIdList", "GET", null, ajax = true)
-                if (retry.available && retry.status > 0 && !retry.sessionExpired) {
-                    return CgmPortalClient.parseUnassignedDevicesJson(retry.status, retry.body)
+            if (!ensureVehiclePage) {
+                val nav = ensureWebViewAtPortalPage(
+                    PortalScripts.VEHICLE_MASTER_URL,
+                    "/vehiclemaster/viewvehiclemasterlist"
+                )
+                if (nav.status == PageEnsureStatus.READY) {
+                    val retry = webViewSameOriginFetch("/VehicleMaster/GetDeviceIdList", "GET", null, ajax = true)
+                    if (retry.available && retry.status > 0 && !retry.sessionExpired) {
+                        return CgmPortalClient.parseUnassignedDevicesJson(retry.status, retry.body)
+                    }
                 }
             }
             val fallback = CgmPortalClient.fetchUnassignedDevices(webUserAgent, retryWithWarmup = false)
             if (fallback.ok) return fallback
             return com.ddr.cgmautomation.network.UnassignedDevicesResult(
                 ok = false,
-                sessionExpired = true,
-                error = "WebView HTTP ${wvRes.status} -> ${wvRes.finalUrl.ifBlank { "login" }} | HTTP fallback: ${fallback.error}"
+                sessionExpired = fallback.sessionExpired || wvRes.status != 403,
+                error = formatWebFetchError("Device list rejected", wvRes) + " | HTTP fallback: ${fallback.error}"
             )
         }
         return CgmPortalClient.fetchUnassignedDevices(webUserAgent)
@@ -321,6 +426,22 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun submitDeviceUnified(device: DeviceEntry): PortalSubmitResult {
+        val nav = ensureWebViewAtPortalPage(
+            PortalScripts.DEVICE_MASTER_URL,
+            "/devicemaster/viewdevicelist"
+        )
+        if (nav.status == PageEnsureStatus.SESSION_EXPIRED) {
+            return PortalSubmitResult(
+                PortalSubmitResult.Status.SESSION_EXPIRED,
+                message = nav.message
+            )
+        }
+        if (nav.status == PageEnsureStatus.ERROR) {
+            return PortalSubmitResult(
+                PortalSubmitResult.Status.ERROR,
+                message = nav.message
+            )
+        }
         val payload = CgmPortalClient.buildDeviceFormEncoded(device)
         val wvRes = webViewSameOriginFetch("/DeviceMaster/AddData", "POST", payload, ajax = true)
         if (wvRes.available) {
@@ -340,7 +461,7 @@ class MainActivity : AppCompatActivity() {
             if (wvRes.status !in 200..299) {
                 return PortalSubmitResult(
                     PortalSubmitResult.Status.ERROR,
-                    message = "HTTP ${wvRes.status} while adding device."
+                    message = formatWebFetchError("Device submit blocked", wvRes)
                 )
             }
             return CgmPortalClient.parseDeviceResponse(wvRes.body)
@@ -353,6 +474,22 @@ class MainActivity : AppCompatActivity() {
         deviceSrNoVal: String,
         depotId: String
     ): PortalSubmitResult {
+        val nav = ensureWebViewAtPortalPage(
+            PortalScripts.VEHICLE_MASTER_URL,
+            "/vehiclemaster/viewvehiclemasterlist"
+        )
+        if (nav.status == PageEnsureStatus.SESSION_EXPIRED) {
+            return PortalSubmitResult(
+                PortalSubmitResult.Status.SESSION_EXPIRED,
+                message = nav.message
+            )
+        }
+        if (nav.status == PageEnsureStatus.ERROR) {
+            return PortalSubmitResult(
+                PortalSubmitResult.Status.ERROR,
+                message = nav.message
+            )
+        }
         val payload = CgmPortalClient.buildVehicleFormEncoded(vehicle, deviceSrNoVal, depotId)
         val wvRes = webViewSameOriginFetch("/VehicleMaster/AddData", "POST", payload, ajax = true)
         if (wvRes.available) {
@@ -371,7 +508,7 @@ class MainActivity : AppCompatActivity() {
             if (wvRes.status !in 200..299) {
                 return PortalSubmitResult(
                     PortalSubmitResult.Status.ERROR,
-                    message = "HTTP ${wvRes.status} while adding vehicle."
+                    message = formatWebFetchError("Vehicle submit blocked", wvRes)
                 )
             }
             return CgmPortalClient.parseVehicleResponse(wvRes.body)
@@ -493,6 +630,11 @@ class MainActivity : AppCompatActivity() {
                 val lowerUrl = url?.lowercase().orEmpty()
                 if (!lowerUrl.startsWith("http")) return
                 if (lastMainFrameError.isNotEmpty()) {
+                    silentNavLatch?.let { latch ->
+                        silentNavError = lastMainFrameError
+                        silentNavLatch = null
+                        latch.countDown()
+                    }
                     return
                 }
                 runCatching { CookieManager.getInstance().flush() }
@@ -512,24 +654,31 @@ class MainActivity : AppCompatActivity() {
                         CgmPortalClient.clearSessionCaches()
                     }
                     updateSessionBadge(loggedIn)
+                    val activeSilentNav = silentNavLatch
+                    if (loggedIn && lowerUrl.contains("/vehiclemaster/")) {
+                        view.evaluateJavascript(PortalScripts.extractDepotPairsFromDomJs()) { depotRaw ->
+                            if (!isUiAlive() || depotRaw.isNullOrBlank() || depotRaw == "null") return@evaluateJavascript
+                            val arrJson = runCatching {
+                                if (depotRaw.startsWith("\"") && depotRaw.endsWith("\"")) {
+                                    JSONObject("{\"v\":$depotRaw}").optString("v", "")
+                                } else {
+                                    depotRaw
+                                }
+                            }.getOrDefault("")
+                            if (arrJson.startsWith("[")) {
+                                CgmPortalClient.cacheDepotJsonArray(arrJson)
+                            }
+                        }
+                    }
+                    if (activeSilentNav != null) {
+                        silentNavResultUrl = url.orEmpty()
+                        silentNavLatch = null
+                        activeSilentNav.countDown()
+                        return@evaluateJavascript
+                    }
                     if (loggedIn) {
                         lastKeepAliveOkMs = System.currentTimeMillis()
                         updateBrowserStatus("Logged in (${shortUrl(url)}). Ready for instant automation!")
-                        if (lowerUrl.contains("/vehiclemaster/")) {
-                            view.evaluateJavascript(PortalScripts.extractDepotPairsFromDomJs()) { depotRaw ->
-                                if (!isUiAlive() || depotRaw.isNullOrBlank() || depotRaw == "null") return@evaluateJavascript
-                                val arrJson = runCatching {
-                                    if (depotRaw.startsWith("\"") && depotRaw.endsWith("\"")) {
-                                        JSONObject("{\"v\":$depotRaw}").optString("v", "")
-                                    } else {
-                                        depotRaw
-                                    }
-                                }.getOrDefault("")
-                                if (arrJson.startsWith("[")) {
-                                    CgmPortalClient.cacheDepotJsonArray(arrJson)
-                                }
-                            }
-                        }
                         if (pendingResumeKind != PendingResumeKind.NONE) {
                             resumePendingWorkflowAfterLogin()
                         } else if (!wasLoggedIn) {
@@ -1227,7 +1376,7 @@ class MainActivity : AppCompatActivity() {
         runIo {
             networkRequestInFlight = true
             val devListRes = try {
-                fetchUnassignedDevicesUnified(afterDeviceSubmit = afterDeviceSubmit)
+                fetchUnassignedDevicesUnified(afterDeviceSubmit = afterDeviceSubmit, ensureVehiclePage = true)
             } finally {
                 networkRequestInFlight = false
             }
@@ -1624,8 +1773,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun getAppVersionName(): String {
         return runCatching {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.9.0"
-        }.getOrDefault("2.9.0")
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.9.1"
+        }.getOrDefault("2.9.1")
     }
 
     private fun checkForUpdatesAutomatically() {
@@ -2090,6 +2239,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         isActivityClosing = true
+        silentNavLatch?.countDown()
+        silentNavLatch = null
         handler.removeCallbacksAndMessages(null)
         dismissActiveDialogSafely()
         activeWebView?.let { wv ->

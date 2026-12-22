@@ -18,7 +18,7 @@ Automates **Masters → Device Masters (`Add device`)** and **Masters → Vehicl
 - **PC Wi-Fi Bridge (optional, Bearer-token protected):** Double-click [run_bridge.bat](run_bridge.bat) (or `npm run bridge`) — prints a per-run `Authorization: Bearer <token>` required by `/api/*`.
 
 ## Android App (`android-app/`)
-- **Prebuilt APK (`v2.9.0` — standalone mobile, persistent login session fix & authenticated-page checks):** [apk/CGM-Automation-v2.9.0.apk](apk/CGM-Automation-v2.9.0.apk)
+- **Prebuilt APK (`v2.9.1` — standalone mobile, HTTP 403 Referer/page-context fix & no re-login loop):** [apk/CGM-Automation-v2.9.1.apk](apk/CGM-Automation-v2.9.1.apk)
 - Includes a built-in `WebView` browser mode (runs directly on the phone) and a PC Wi-Fi Bridge mode (`pc_bridge.js`).
 - Build APK locally with `./gradlew assembleDebug` inside `android-app/` (outputs `app/build/outputs/apk/debug/app-debug.apk`).
 

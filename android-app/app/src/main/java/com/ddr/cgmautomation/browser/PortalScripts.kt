@@ -76,9 +76,17 @@ object PortalScripts {
                 window.__cgmFetchResults = window.__cgmFetchResults || {};
                 delete window.__cgmFetchResults[cfg.reqId];
                 var headers = {};
-                headers['Accept'] = cfg.ajax ? 'application/json, text/javascript, */*; q=0.01' : 'text/html,*/*';
+                headers['Accept'] = cfg.ajax ? '*/*' : 'text/html,*/*';
                 if (cfg.ajax) headers['X-Requested-With'] = 'XMLHttpRequest';
                 if (cfg.body !== null) headers['Content-Type'] = 'application/x-www-form-urlencoded; charset=UTF-8';
+                var reqBody = cfg.body;
+                if (reqBody !== null && reqBody.indexOf('__RequestVerificationToken=') < 0) {
+                    var tokenEl = document.querySelector('input[name="__RequestVerificationToken"]');
+                    if (tokenEl && tokenEl.value) {
+                        reqBody = reqBody + (reqBody.length ? '&' : '') +
+                            '__RequestVerificationToken=' + encodeURIComponent(tokenEl.value);
+                    }
+                }
                 var controller = (typeof AbortController === 'function') ? new AbortController() : null;
                 var timer = controller ? setTimeout(function() { controller.abort(); }, 25000) : null;
                 var opts = {
@@ -89,7 +97,7 @@ object PortalScripts {
                     headers: headers
                 };
                 if (controller) opts.signal = controller.signal;
-                if (cfg.body !== null) opts.body = cfg.body;
+                if (reqBody !== null) opts.body = reqBody;
                 fetch(cfg.url, opts)
                     .then(function(res) {
                         return res.text().then(function(txt) {
@@ -100,6 +108,7 @@ object PortalScripts {
                                 status: res.status,
                                 url: res.url || '',
                                 redirected: !!res.redirected,
+                                referer: window.location.href || '',
                                 body: txt.slice(0, 1000000)
                             });
                         });
@@ -112,6 +121,7 @@ object PortalScripts {
                             status: 0,
                             url: '',
                             redirected: false,
+                            referer: window.location.href || '',
                             body: '',
                             error: String((err && err.message) || err || 'Network error')
                         });

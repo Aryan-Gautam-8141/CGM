@@ -339,8 +339,14 @@ class GpsBullParserTest {
         assertTrue(CgmPortalClient.classifySessionExpired(302, "https://vtmscgm.gujarat.gov.in/", "", ajax = false))
         assertTrue(CgmPortalClient.classifySessionExpired(302, "/Account/Login?ReturnUrl=%2FVehicleMaster", "", ajax = true))
         assertTrue(CgmPortalClient.classifySessionExpired(401, "", "", ajax = true))
-        assertTrue(CgmPortalClient.classifySessionExpired(403, "", "", ajax = true))
+        assertFalse(CgmPortalClient.classifySessionExpired(403, "", "", ajax = true))
+        assertFalse(CgmPortalClient.classifySessionExpired(403, "", "<html><body>Access denied</body></html>", ajax = true))
+        assertTrue(CgmPortalClient.classifySessionExpired(403, "", "<html><body>Session expired. Please login.</body></html>", ajax = true))
         assertTrue(CgmPortalClient.classifySessionExpired(200, "", "<input id=\"txtCaptcha\" />", ajax = true))
+        assertEquals(
+            "Forbidden by WAF",
+            CgmPortalClient.summarizeHttpErrorBody("<html><style>body{color:red}</style><script>alert(1)</script><body><b>Forbidden</b> by WAF</body></html>")
+        )
         assertTrue(CgmPortalClient.classifySessionExpired(200, "", "<html><form><input type=\"password\" /></form></html>", ajax = true))
 
         assertFalse(CgmPortalClient.classifySessionExpired(302, "/Home/Error", "", ajax = true))

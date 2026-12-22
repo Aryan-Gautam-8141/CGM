@@ -420,7 +420,7 @@ object CgmPortalClient {
             if (res.code !in 200..299) {
                 return@runCatching PortalSubmitResult(
                     PortalSubmitResult.Status.ERROR,
-                    message = "HTTP ${res.code} while adding device."
+                    message = res.reason.ifBlank { "HTTP ${res.code} while adding device." }
                 )
             }
             parseDeviceResponse(res.body)
@@ -518,7 +518,7 @@ object CgmPortalClient {
             if (res.code !in 200..299) {
                 return@runCatching PortalSubmitResult(
                     PortalSubmitResult.Status.ERROR,
-                    message = "HTTP ${res.code} while adding vehicle."
+                    message = res.reason.ifBlank { "HTTP ${res.code} while adding vehicle." }
                 )
             }
             parseVehicleResponse(res.body)
@@ -682,13 +682,35 @@ object CgmPortalClient {
         val reason: String = ""
     )
 
+    internal fun summarizeHttpErrorBody(body: String): String {
+        if (body.isBlank()) return ""
+        val stripped = body
+            .replace(Regex("(?is)<style[^>]*>.*?</style>"), " ")
+            .replace(Regex("(?is)<script[^>]*>.*?</script>"), " ")
+            .replace(Regex("<[^>]+>"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        return stripped.take(220)
+    }
+
     internal fun classifySessionExpired(
         code: Int,
         location: String,
         body: String,
         ajax: Boolean
     ): Boolean {
-        if (code == 401 || code == 403) return true
+        if (code == 401) return true
+        if (code == 403) {
+            // Treat 403 Forbidden (e.g., WAF, Referer/CSRF, role check) as ERROR — not SESSION_EXPIRED —
+            // unless the response body explicitly indicates login or session expiry.
+            return body.contains("txtCaptcha", ignoreCase = true) ||
+                body.contains("CaptchaInputText", ignoreCase = true) ||
+                body.contains("btnlogin", ignoreCase = true) ||
+                body.contains("session expired", ignoreCase = true) ||
+                body.contains("please login", ignoreCase = true) ||
+                body.contains("login again", ignoreCase = true) ||
+                body.contains("returnurl", ignoreCase = true)
+        }
         if (code in 300..399) {
             return isLoginRedirectUrl(location)
         }
@@ -826,7 +848,7 @@ object CgmPortalClient {
             val location = conn.getHeaderField("Location").orEmpty()
             recordSetCookieHeaders(urlStr, conn.headerFields)
 
-            if (code in 300..399 || code == 401 || code == 403) {
+            if (code in 300..399 || code == 401) {
                 val expired = classifySessionExpired(code, location, "", ajax)
                 val cookiesMeta = cookieNamesForDiagnostics(urlStr)
                 val detail = if (location.isNotBlank()) {
@@ -847,7 +869,8 @@ object CgmPortalClient {
             val reason = if (expired) {
                 "HTTP $code login HTML on ${URL(urlStr).path} (cookies: ${cookieNamesForDiagnostics(urlStr)})"
             } else if (code !in 200..299) {
-                "HTTP $code on ${URL(urlStr).path}"
+                val snippet = summarizeHttpErrorBody(text)
+                if (snippet.isNotEmpty()) "HTTP $code on ${URL(urlStr).path}: $snippet" else "HTTP $code on ${URL(urlStr).path}"
             } else {
                 ""
             }
