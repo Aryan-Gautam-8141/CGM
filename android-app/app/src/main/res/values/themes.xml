@@ -3,7 +3,16 @@
         <item name="colorPrimary">@color/cgm_primary</item>
         <item name="colorOnPrimary">@color/cgm_on_primary</item>
         <item name="colorPrimaryContainer">@color/cgm_primary_container</item>
+        <item name="colorOnPrimaryContainer">@color/cgm_toolbar</item>
+        <item name="colorSecondary">@color/cgm_primary_light</item>
+        <item name="colorOnSecondary">@color/cgm_on_primary</item>
+        <item name="colorSecondaryContainer">@color/cgm_primary_container</item>
+        <item name="colorOnSecondaryContainer">@color/cgm_toolbar</item>
+        <item name="colorSurface">@color/cgm_card</item>
+        <item name="colorSurfaceVariant">@color/cgm_browser_bar</item>
+        <item name="colorOutline">@color/cgm_outline</item>
         <item name="android:colorBackground">@color/cgm_surface</item>
-        <item name="android:statusBarColor">@color/cgm_primary</item>
+        <item name="android:statusBarColor">@color/cgm_toolbar</item>
+        <item name="android:navigationBarColor">@color/cgm_card</item>
     </style>
 </resources>

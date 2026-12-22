@@ -1,13 +1,19 @@
 <resources>
-    <color name="cgm_primary">#0B57D0</color>
+    <!-- CGM VTMS Portal (slate + bronze emblem palette from login-modern.css) -->
+    <color name="cgm_toolbar">#161E27</color>
+    <color name="cgm_primary">#8A6834</color>
+    <color name="cgm_primary_dark">#6F5328</color>
+    <color name="cgm_primary_light">#A8834B</color>
+    <color name="cgm_gold_accent">#D2B27C</color>
     <color name="cgm_on_primary">#FFFFFF</color>
-    <color name="cgm_primary_container">#D3E3FD</color>
-    <color name="cgm_surface">#F8FAFD</color>
+    <color name="cgm_primary_container">#F3ECDF</color>
+    <color name="cgm_surface">#F4F5F7</color>
     <color name="cgm_card">#FFFFFF</color>
-    <color name="cgm_outline">#D7DEE8</color>
-    <color name="cgm_text">#1A1C1E</color>
-    <color name="cgm_muted">#5F6368</color>
-    <color name="cgm_success">#137333</color>
-    <color name="cgm_warning">#B06000</color>
-    <color name="cgm_error">#C5221F</color>
+    <color name="cgm_outline">#D0D5DD</color>
+    <color name="cgm_text">#18212B</color>
+    <color name="cgm_muted">#5F6B7A</color>
+    <color name="cgm_browser_bar">#ECEFF3</color>
+    <color name="cgm_success">#1F8A5B</color>
+    <color name="cgm_warning">#8A6834</color>
+    <color name="cgm_error">#C4322B</color>
 </resources>

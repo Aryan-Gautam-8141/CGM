@@ -10,7 +10,8 @@
         android:id="@+id/toolbar"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:background="@color/cgm_primary"
+        android:background="@color/cgm_toolbar"
+        android:theme="@style/ThemeOverlay.Material3.Dark.ActionBar"
         app:menu="@menu/toolbar_menu"
         app:title="CGM VTMS Automation"
         app:titleTextColor="@color/cgm_on_primary" />
@@ -23,7 +24,7 @@
         android:layout_marginTop="6dp"
         android:layout_marginBottom="4dp"
         android:visibility="gone"
-        app:cardBackgroundColor="#FFF3E0"
+        app:cardBackgroundColor="#FDF2F2"
         app:cardCornerRadius="8dp"
         app:cardElevation="2dp"
         app:strokeColor="@color/cgm_error"
@@ -275,13 +276,35 @@
                         android:orientation="vertical"
                         android:padding="14dp">
 
-                        <TextView
-                            android:layout_width="wrap_content"
+                        <LinearLayout
+                            android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:text="Vehicle Details (Optional)"
-                            android:textColor="@color/cgm_text"
-                            android:textSize="15sp"
-                            android:textStyle="bold" />
+                            android:gravity="center_vertical"
+                            android:orientation="horizontal">
+
+                            <TextView
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_weight="1"
+                                android:text="Vehicle Details (Optional)"
+                                android:textColor="@color/cgm_text"
+                                android:textSize="15sp"
+                                android:textStyle="bold" />
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btnVehiclePaste"
+                                style="@style/Widget.Material3.Button.TextButton"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="Paste" />
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btnVehicleClear"
+                                style="@style/Widget.Material3.Button.TextButton"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="Clear" />
+                        </LinearLayout>
 
                         <TextView
                             android:layout_width="match_parent"
@@ -335,13 +358,31 @@
                         android:orientation="vertical"
                         android:padding="14dp">
 
-                        <TextView
-                            android:layout_width="wrap_content"
+                        <LinearLayout
+                            android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:text="Parsed Mapping Preview (Billing Network)"
-                            android:textColor="@color/cgm_text"
-                            android:textSize="14sp"
-                            android:textStyle="bold" />
+                            android:gravity="center_vertical"
+                            android:orientation="horizontal">
+
+                            <TextView
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_weight="1"
+                                android:text="Parsed Mapping Preview (Billing Network)"
+                                android:textColor="@color/cgm_text"
+                                android:textSize="14sp"
+                                android:textStyle="bold" />
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btnCopySims"
+                                style="@style/Widget.Material3.Button.OutlinedButton"
+                                android:layout_width="wrap_content"
+                                android:layout_height="36dp"
+                                android:minWidth="0dp"
+                                android:paddingHorizontal="10dp"
+                                android:text="Copy SIMs"
+                                android:textSize="12sp" />
+                        </LinearLayout>
 
                         <TextView
                             android:id="@+id/tvParsedPreview"
@@ -393,7 +434,7 @@
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:background="#E8F0FE"
+                android:background="@color/cgm_browser_bar"
                 android:orientation="vertical"
                 android:paddingHorizontal="10dp"
                 android:paddingVertical="6dp">
@@ -624,6 +665,10 @@
         android:id="@+id/bottomNav"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
+        android:background="@color/cgm_card"
+        app:itemIconTint="@color/bottom_nav_tint"
+        app:itemRippleColor="@color/cgm_primary_container"
+        app:itemTextColor="@color/bottom_nav_tint"
         app:menu="@menu/bottom_nav_menu" />
 
 </LinearLayout>

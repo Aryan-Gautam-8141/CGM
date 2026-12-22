@@ -10,6 +10,7 @@ import com.ddr.cgmautomation.service.BotCandidateMessage
 import com.ddr.cgmautomation.service.GpsBullBotMatcher
 import com.ddr.cgmautomation.update.UpdateManager
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertThrows
 import org.junit.Test
@@ -320,5 +321,35 @@ class GpsBullParserTest {
         assertTrue(GpsBullBotMatcher.isDuplicateWithinWindow("a:b", 1000L, "a:b", 5000L))
         assertTrue(!GpsBullBotMatcher.isDuplicateWithinWindow("a:b", 1000L, "a:b", 15000L))
         assertTrue(!GpsBullBotMatcher.isDuplicateWithinWindow("a:b", 1000L, "a:c", 2000L))
+    }
+
+    @Test
+    fun formatsSimSequenceInBillingOrder() {
+        val devices = GpsBullParser.parseDevices("$sampleAV\n\n$sampleVB")
+        assertEquals(
+            "5754343438897\n5755171161488",
+            GpsBullParser.formatSimSequence(listOf(devices[0]))
+        )
+        assertEquals(
+            "5754343438897\n5755171161488\n5755171136126\n5752172571018",
+            GpsBullParser.formatSimSequence(devices)
+        )
+    }
+
+    @Test
+    fun classifiesSessionExpiredAccurately() {
+        assertTrue(CgmPortalClient.classifySessionExpired(302, "/", "", ajax = true))
+        assertTrue(CgmPortalClient.classifySessionExpired(302, "https://vtmscgm.gujarat.gov.in/", "", ajax = false))
+        assertTrue(CgmPortalClient.classifySessionExpired(302, "/Account/Login?ReturnUrl=%2FVehicleMaster", "", ajax = true))
+        assertTrue(CgmPortalClient.classifySessionExpired(401, "", "", ajax = true))
+        assertTrue(CgmPortalClient.classifySessionExpired(403, "", "", ajax = true))
+        assertTrue(CgmPortalClient.classifySessionExpired(200, "", "<input id=\"txtCaptcha\" />", ajax = true))
+        assertTrue(CgmPortalClient.classifySessionExpired(200, "", "<html><form><input type=\"password\" /></form></html>", ajax = true))
+
+        assertFalse(CgmPortalClient.classifySessionExpired(302, "/Home/Error", "", ajax = true))
+        assertFalse(CgmPortalClient.classifySessionExpired(500, "", "<html><body>Web Page Blocked!</body></html>", ajax = true))
+        assertFalse(CgmPortalClient.classifySessionExpired(503, "", "<html>Service Unavailable</html>", ajax = true))
+        assertFalse(CgmPortalClient.classifySessionExpired(200, "", "<div>Transient server message</div>", ajax = true))
+        assertFalse(CgmPortalClient.classifySessionExpired(200, "", """{"Data":["1"],"Errors":null}""", ajax = true))
     }
 }

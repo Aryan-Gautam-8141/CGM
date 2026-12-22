@@ -194,6 +194,11 @@ object GpsBullParser {
         return blocks.mapIndexed { idx, block -> parseDeviceBlock(block, idx) }
     }
 
+    fun formatSimSequence(devices: List<DeviceEntry>): String =
+        devices.flatMap { listOf(it.esim1Number, it.esim2Number) }
+            .filter { it.isNotBlank() }
+            .joinToString("\n")
+
     fun normalizeVehicleReg(rawReg: String): String {
         val cleaned = rawReg.uppercase(Locale.US).replace(Regex("[^A-Z0-9]"), "")
         require(REG_REGEX.matches(cleaned) && cleaned.length <= 29) {

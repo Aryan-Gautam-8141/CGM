@@ -56,6 +56,9 @@ object CgmPortalClient {
     const val VEHICLE_GET_DEVICE_LIST_URL = "https://vtmscgm.gujarat.gov.in/VehicleMaster/GetDeviceIdList"
     const val VEHICLE_ADD_URL = "https://vtmscgm.gujarat.gov.in/VehicleMaster/AddData"
 
+    private val sessionLock = Any()
+    private val inMemorySessionCookies = LinkedHashMap<String, String>()
+
     @Volatile
     private var cachedDepotMap: Map<String, Pair<String, String>> = emptyMap()
 
@@ -84,11 +87,84 @@ object CgmPortalClient {
     }
 
     fun clearSessionCaches() {
-        cachedDepotMap = emptyMap()
+        synchronized(sessionLock) {
+            cachedDepotMap = emptyMap()
+            inMemorySessionCookies.clear()
+        }
     }
 
     private fun safeGetCookie(url: String): String =
         runCatching { CookieManager.getInstance().getCookie(url).orEmpty() }.getOrDefault("")
+
+    private fun buildCookieHeader(urlStr: String): String {
+        val merged = LinkedHashMap<String, String>()
+        // Overlay persisted WebView CookieManager cookies first (BASE_URL, then target URL).
+        mergeCookieString(merged, safeGetCookie(BASE_URL))
+        if (urlStr != BASE_URL) {
+            mergeCookieString(merged, safeGetCookie(urlStr))
+        }
+        // Fill any rotated cookies captured from recent HTTP Set-Cookie headers if CookieManager hasn't flushed yet.
+        for ((name, pair) in inMemorySessionCookies) {
+            if (!merged.containsKey(name)) {
+                merged[name] = pair
+            }
+        }
+        return merged.values.joinToString("; ")
+    }
+
+    private fun mergeCookieString(target: MutableMap<String, String>, raw: String) {
+        if (raw.isBlank()) return
+        raw.split(';').forEach { part ->
+            val trimmed = part.trim()
+            val eq = trimmed.indexOf('=')
+            if (eq > 0) {
+                val name = trimmed.substring(0, eq).trim()
+                if (name.isNotEmpty()) {
+                    target[name] = trimmed
+                }
+            }
+        }
+    }
+
+    private fun recordSetCookieHeaders(urlStr: String, headers: Map<String?, List<String>>) {
+        val cm = runCatching { CookieManager.getInstance() }.getOrNull()
+        val setCookies = headers.entries
+            .filter { it.key?.equals("Set-Cookie", ignoreCase = true) == true }
+            .flatMap { it.value.orEmpty() }
+        if (setCookies.isEmpty()) return
+
+        for (sc in setCookies) {
+            val segments = sc.split(';')
+            val nameVal = segments.firstOrNull()?.trim().orEmpty()
+            val eq = nameVal.indexOf('=')
+            if (eq > 0) {
+                val name = nameVal.substring(0, eq).trim()
+                val value = nameVal.substring(eq + 1).trim()
+                val lowerAttrs = sc.lowercase(Locale.US)
+                val expired = value.isEmpty() ||
+                    lowerAttrs.contains("max-age=0") ||
+                    lowerAttrs.contains("max-age=-") ||
+                    lowerAttrs.contains("1970") ||
+                    lowerAttrs.contains("01-jan-1970")
+                if (expired) {
+                    inMemorySessionCookies.remove(name)
+                } else if (name.isNotEmpty()) {
+                    inMemorySessionCookies[name] = nameVal
+                }
+            }
+            val isRootPath = segments.drop(1).none {
+                it.trim().startsWith("path=", ignoreCase = true) &&
+                    it.trim().substringAfter('=').trim() != "/"
+            }
+            runCatching {
+                cm?.setCookie(urlStr, sc)
+                if (isRootPath && urlStr != BASE_URL) {
+                    cm?.setCookie(BASE_URL, sc)
+                }
+            }
+        }
+        runCatching { cm?.flush() }
+    }
 
     fun testPortalReachability(userAgent: String): String {
         return runCatching {
@@ -96,7 +172,6 @@ object CgmPortalClient {
             val res = httpRequest(
                 urlStr = BASE_URL,
                 method = "GET",
-                cookie = safeGetCookie(BASE_URL),
                 userAgent = userAgent,
                 referer = BASE_URL,
                 body = null,
@@ -108,27 +183,57 @@ object CgmPortalClient {
         }
     }
 
-    fun fetchUnassignedDevices(userAgent: String): UnassignedDevicesResult {
-        val cookie = safeGetCookie(BASE_URL)
-        if (cookie.isBlank()) {
-            return UnassignedDevicesResult(ok = false, sessionExpired = true, error = "Not logged in")
-        }
+    fun pingKeepAlive(userAgent: String): UnassignedDevicesResult =
+        fetchUnassignedDevices(userAgent, retryWithWarmup = false)
 
+    fun fetchUnassignedDevices(userAgent: String, retryWithWarmup: Boolean = true): UnassignedDevicesResult {
         return runCatching {
-            val res = httpRequest(
+            var res = httpRequest(
                 urlStr = VEHICLE_GET_DEVICE_LIST_URL,
                 method = "GET",
-                cookie = cookie,
                 userAgent = userAgent,
                 referer = VEHICLE_LIST_URL,
                 body = null,
                 ajax = true
             )
+            if (res.sessionExpired && retryWithWarmup && res.code != 0) {
+                // Right after DeviceMaster/AddData, warm up the Vehicle Master controller once before declaring expiry.
+                Thread.sleep(250L)
+                val warmRes = httpRequest(
+                    urlStr = VEHICLE_LIST_URL,
+                    method = "GET",
+                    userAgent = userAgent,
+                    referer = BASE_URL,
+                    body = null,
+                    ajax = false
+                )
+                if (!warmRes.sessionExpired && warmRes.code in 200..299) {
+                    res = httpRequest(
+                        urlStr = VEHICLE_GET_DEVICE_LIST_URL,
+                        method = "GET",
+                        userAgent = userAgent,
+                        referer = VEHICLE_LIST_URL,
+                        body = null,
+                        ajax = true
+                    )
+                }
+            }
             if (res.sessionExpired) {
-                return@runCatching UnassignedDevicesResult(ok = false, sessionExpired = true, error = "Session expired")
+                return@runCatching UnassignedDevicesResult(
+                    ok = false,
+                    sessionExpired = true,
+                    error = res.reason.ifBlank { "Session expired" }
+                )
             }
             if (res.code !in 200..299) {
                 return@runCatching UnassignedDevicesResult(ok = false, error = "HTTP ${res.code} reading device list")
+            }
+            val trimmed = res.body.trimStart()
+            if (!trimmed.startsWith("[")) {
+                return@runCatching UnassignedDevicesResult(
+                    ok = false,
+                    error = "Unexpected device list payload (HTTP ${res.code}): ${res.body.take(120)}"
+                )
             }
             val arr = JSONArray(res.body)
             val map = LinkedHashMap<String, String>(arr.length())
@@ -148,26 +253,25 @@ object CgmPortalClient {
 
     fun ensureDepotMap(userAgent: String): DepotMapResult {
         val existing = cachedDepotMap
-        if (existing.size >= 40) {
+        if (existing.isNotEmpty()) {
             return DepotMapResult(ok = true, depotMap = existing)
-        }
-        val cookie = safeGetCookie(BASE_URL)
-        if (cookie.isBlank()) {
-            return DepotMapResult(ok = false, sessionExpired = true, error = "Not logged in")
         }
 
         return runCatching {
             val res = httpRequest(
                 urlStr = VEHICLE_LIST_URL,
                 method = "GET",
-                cookie = cookie,
                 userAgent = userAgent,
                 referer = BASE_URL,
                 body = null,
                 ajax = false
             )
             if (res.sessionExpired) {
-                return@runCatching DepotMapResult(ok = false, sessionExpired = true, error = "Session expired")
+                return@runCatching DepotMapResult(
+                    ok = false,
+                    sessionExpired = true,
+                    error = res.reason.ifBlank { "Session expired" }
+                )
             }
             if (res.code !in 200..299) {
                 return@runCatching DepotMapResult(ok = false, error = "HTTP ${res.code} loading district list")
@@ -201,11 +305,6 @@ object CgmPortalClient {
     }
 
     fun submitDevice(device: DeviceEntry, userAgent: String): PortalSubmitResult {
-        val cookie = safeGetCookie(BASE_URL)
-        if (cookie.isBlank()) {
-            return PortalSubmitResult(PortalSubmitResult.Status.SESSION_EXPIRED, message = "Not logged in")
-        }
-
         val form = listOf(
             "sort" to "",
             "group" to "",
@@ -244,7 +343,6 @@ object CgmPortalClient {
             val res = httpRequest(
                 urlStr = DEVICE_ADD_URL,
                 method = "POST",
-                cookie = cookie,
                 userAgent = userAgent,
                 referer = DEVICE_LIST_URL,
                 body = encodeForm(form),
@@ -253,7 +351,7 @@ object CgmPortalClient {
             if (res.sessionExpired) {
                 return@runCatching PortalSubmitResult(
                     PortalSubmitResult.Status.SESSION_EXPIRED,
-                    message = "Session expired — please solve CAPTCHA & log in again."
+                    message = res.reason.ifBlank { "Session expired — please solve CAPTCHA & log in again." }
                 )
             }
             if (res.code !in 200..299) {
@@ -274,11 +372,6 @@ object CgmPortalClient {
         depotId: String,
         userAgent: String
     ): PortalSubmitResult {
-        val cookie = safeGetCookie(BASE_URL)
-        if (cookie.isBlank()) {
-            return PortalSubmitResult(PortalSubmitResult.Status.SESSION_EXPIRED, message = "Not logged in")
-        }
-
         val form = listOf(
             "sort" to "",
             "group" to "",
@@ -340,7 +433,6 @@ object CgmPortalClient {
             val res = httpRequest(
                 urlStr = VEHICLE_ADD_URL,
                 method = "POST",
-                cookie = cookie,
                 userAgent = userAgent,
                 referer = VEHICLE_LIST_URL,
                 body = encodeForm(form),
@@ -349,7 +441,7 @@ object CgmPortalClient {
             if (res.sessionExpired) {
                 return@runCatching PortalSubmitResult(
                     PortalSubmitResult.Status.SESSION_EXPIRED,
-                    message = "Session expired — please solve CAPTCHA & log in again."
+                    message = res.reason.ifBlank { "Session expired — please solve CAPTCHA & log in again." }
                 )
             }
             if (res.code !in 200..299) {
@@ -511,7 +603,48 @@ object CgmPortalClient {
             "${URLEncoder.encode(k, "UTF-8")}=${URLEncoder.encode(v, "UTF-8")}"
         }
 
-    private data class HttpRes(val code: Int, val body: String, val sessionExpired: Boolean)
+    private data class HttpRes(
+        val code: Int,
+        val body: String,
+        val sessionExpired: Boolean,
+        val location: String = "",
+        val reason: String = ""
+    )
+
+    internal fun classifySessionExpired(
+        code: Int,
+        location: String,
+        body: String,
+        ajax: Boolean
+    ): Boolean {
+        if (code == 401 || code == 403) return true
+        if (code in 300..399) {
+            val loc = location.trim().lowercase(Locale.US)
+            val pathOnly = loc.substringBefore('?').substringBefore('#')
+            return pathOnly.isEmpty() ||
+                pathOnly == "/" ||
+                pathOnly == "https://vtmscgm.gujarat.gov.in" ||
+                pathOnly == "https://vtmscgm.gujarat.gov.in/" ||
+                pathOnly.contains("/login") ||
+                pathOnly.contains("/account/log") ||
+                pathOnly.contains("default.aspx")
+        }
+        if (code !in 200..299) {
+            // Do not misclassify HTTP 4xx/5xx HTML error pages as session expiry.
+            return false
+        }
+        val hasLoginMarker = body.contains("txtCaptcha", ignoreCase = true) ||
+            body.contains("CaptchaInputText", ignoreCase = true) ||
+            body.contains("CaptchaCode", ignoreCase = true) ||
+            body.contains("btnlogin", ignoreCase = true)
+        if (hasLoginMarker) return true
+        if (ajax && body.trimStart().startsWith("<")) {
+            return body.contains("type=\"password\"", ignoreCase = true) ||
+                body.contains("type='password'", ignoreCase = true) ||
+                body.contains("session expired", ignoreCase = true)
+        }
+        return false
+    }
 
     private val ipv4SslSocketFactory: SSLSocketFactory by lazy {
         val delegate = HttpsURLConnection.getDefaultSSLSocketFactory()
@@ -562,13 +695,21 @@ object CgmPortalClient {
     private fun httpRequest(
         urlStr: String,
         method: String,
-        cookie: String,
         userAgent: String,
         referer: String,
         body: String?,
         ajax: Boolean
-    ): HttpRes {
+    ): HttpRes = synchronized(sessionLock) {
         require(isAllowedPortalUrl(urlStr)) { "Blocked non-portal URL: $urlStr" }
+        val cookie = buildCookieHeader(urlStr)
+        if (cookie.isBlank() && urlStr != BASE_URL) {
+            return@synchronized HttpRes(
+                code = 0,
+                body = "",
+                sessionExpired = true,
+                reason = "Not logged in (no portal cookie)"
+            )
+        }
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             if (this is HttpsURLConnection) {
                 sslSocketFactory = ipv4SslSocketFactory
@@ -577,7 +718,9 @@ object CgmPortalClient {
             instanceFollowRedirects = false
             connectTimeout = 8000
             readTimeout = 15000
-            setRequestProperty("Cookie", cookie)
+            if (cookie.isNotBlank()) {
+                setRequestProperty("Cookie", cookie)
+            }
             setRequestProperty("User-Agent", userAgent)
             setRequestProperty("Referer", referer)
             setRequestProperty("Origin", "https://vtmscgm.gujarat.gov.in")
@@ -600,17 +743,13 @@ object CgmPortalClient {
                 }
             }
             val code = conn.responseCode
-            runCatching {
-                val cm = CookieManager.getInstance()
-                conn.headerFields.entries
-                    .filter { it.key?.equals("Set-Cookie", ignoreCase = true) == true }
-                    .flatMap { it.value.orEmpty() }
-                    .forEach { sc -> cm.setCookie(BASE_URL, sc) }
-                cm.flush()
-            }
+            val location = conn.getHeaderField("Location").orEmpty()
+            recordSetCookieHeaders(urlStr, conn.headerFields)
 
             if (code in 300..399 || code == 401 || code == 403) {
-                return HttpRes(code, "", sessionExpired = true)
+                val expired = classifySessionExpired(code, location, "", ajax)
+                val detail = if (location.isNotBlank()) "HTTP $code -> $location" else "HTTP $code"
+                return@synchronized HttpRes(code, "", sessionExpired = expired, location = location, reason = detail)
             }
 
             val stream = if (code >= 400) conn.errorStream else conn.inputStream
@@ -619,11 +758,15 @@ object CgmPortalClient {
             } else {
                 ""
             }
-            val looksLikeLogin = text.contains("txtCaptcha", ignoreCase = true) ||
-                text.contains("CaptchaInputText", ignoreCase = true) ||
-                text.contains("btnlogin", ignoreCase = true) ||
-                (ajax && text.trimStart().startsWith("<"))
-            return HttpRes(code, text, sessionExpired = looksLikeLogin)
+            val expired = classifySessionExpired(code, location, text, ajax)
+            val reason = if (expired) {
+                "HTTP $code login HTML on ${URL(urlStr).path}"
+            } else if (code !in 200..299) {
+                "HTTP $code on ${URL(urlStr).path}"
+            } else {
+                ""
+            }
+            return@synchronized HttpRes(code, text, sessionExpired = expired, location = location, reason = reason)
         } finally {
             conn.disconnect()
         }

@@ -4,6 +4,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -74,6 +75,8 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -94,6 +97,9 @@ class MainActivity : AppCompatActivity() {
     private val ioExecutor: ExecutorService = Executors.newFixedThreadPool(2) { r ->
         Thread(r, "cgm-io-${ioThreadSeq.getAndIncrement()}").apply { isDaemon = true }
     }
+    private val keepAliveScheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "cgm-keepalive").apply { isDaemon = true }
+    }
 
     private var activeWebView: WebView? = null
     private var activeDialog: AlertDialog? = null
@@ -102,8 +108,11 @@ class MainActivity : AppCompatActivity() {
     private var isActivityClosing: Boolean = false
     @Volatile
     private var keepAliveInFlight: Boolean = false
+    @Volatile
+    private var lastKeepAliveOkMs: Long = 0L
 
     private var webUserAgent: String = MOBILE_CHROME_UA
+    @Volatile
     private var isPortalLoggedIn: Boolean = false
     private var lastMainFrameError: String = ""
     private var ipv4RelayApplied: Boolean = false
@@ -111,6 +120,7 @@ class MainActivity : AppCompatActivity() {
     private var pendingDevices: MutableList<DeviceEntry> = mutableListOf()
     private var pendingVehicleOnlyImei: String = ""
     private var pendingVehicleOnlyReg: String = ""
+    @Volatile
     private var activeBatchRunning: Boolean = false
 
     private val persistentAlertItems: MutableList<String> = mutableListOf()
@@ -118,24 +128,11 @@ class MainActivity : AppCompatActivity() {
     private var hasAutoCheckedUpdate: Boolean = false
     private var hasShownAutoUpdateDialog: Boolean = false
 
-    private val keepAliveRunnable = object : Runnable {
-        override fun run() {
-            if (!isUiAlive()) return
-            if (isPortalLoggedIn && !keepAliveInFlight) {
-                keepAliveInFlight = true
-                runCatching {
-                    activeWebView?.evaluateJavascript(PortalScripts.keepSessionAliveJs(), null)
-                    CookieManager.getInstance().flush()
-                }
-                refreshSessionStatusAsync(quiet = true)
-            }
-            handler.postDelayed(this, 60_000L)
-        }
-    }
-
     companion object {
         private const val ALERT_CHANNEL_ID = "cgm_already_added_alerts"
         private const val REQ_POST_NOTIFICATIONS = 1001
+        private const val KEEP_ALIVE_INTERVAL_MS = 3L * 60L * 1000L
+        private const val KEEP_ALIVE_RESUME_THRESHOLD_MS = 90L * 1000L
         private const val MOBILE_CHROME_UA =
             "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
     }
@@ -162,13 +159,24 @@ class MainActivity : AppCompatActivity() {
         setupUi()
         setupBackNavigation()
         refreshAuditLogs()
+        startKeepAliveScheduler()
         handler.postDelayed({ checkForUpdatesAutomatically() }, 1500L)
     }
 
-    override fun onStart() {
-        super.onStart()
-        handler.removeCallbacks(keepAliveRunnable)
-        handler.postDelayed(keepAliveRunnable, 60_000L)
+    private fun startKeepAliveScheduler() {
+        // Keeps the portal's sliding idle session alive even while switching to WhatsApp Business
+        // (until the user logs out or closes the app). Server-side hard limits still apply.
+        keepAliveScheduler.scheduleWithFixedDelay(
+            {
+                if (isActivityClosing || !isPortalLoggedIn || activeBatchRunning || keepAliveInFlight) {
+                    return@scheduleWithFixedDelay
+                }
+                triggerKeepAlivePing(quiet = true)
+            },
+            KEEP_ALIVE_INTERVAL_MS,
+            KEEP_ALIVE_INTERVAL_MS,
+            TimeUnit.MILLISECONDS
+        )
     }
 
     override fun onResume() {
@@ -185,6 +193,13 @@ class MainActivity : AppCompatActivity() {
                 wv.resumeTimers()
             }
         }
+        if (isPortalLoggedIn &&
+            !activeBatchRunning &&
+            !keepAliveInFlight &&
+            (System.currentTimeMillis() - lastKeepAliveOkMs) > KEEP_ALIVE_RESUME_THRESHOLD_MS
+        ) {
+            triggerKeepAlivePing(quiet = true)
+        }
     }
 
     override fun onPause() {
@@ -195,11 +210,6 @@ class MainActivity : AppCompatActivity() {
             CookieManager.getInstance().flush()
         }
         super.onPause()
-    }
-
-    override fun onStop() {
-        handler.removeCallbacks(keepAliveRunnable)
-        super.onStop()
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -279,12 +289,18 @@ class MainActivity : AppCompatActivity() {
                     val json = parseJsJsonResult(raw)
                     val loggedIn = json.optBoolean("loggedIn", false)
                     val hasLogin = json.optBoolean("hasLogin", false)
+                    val wasLoggedIn = isPortalLoggedIn
+                    if (hasLogin) {
+                        CgmPortalClient.clearSessionCaches()
+                    }
                     updateSessionBadge(loggedIn)
                     if (loggedIn) {
+                        lastKeepAliveOkMs = System.currentTimeMillis()
                         updateBrowserStatus("Logged in (${shortUrl(url)}). Ready for instant automation!")
-                        runIo { CgmPortalClient.ensureDepotMap(webUserAgent) }
                         if (pendingResumeKind != PendingResumeKind.NONE) {
                             resumePendingWorkflowAfterLogin()
+                        } else if (!wasLoggedIn) {
+                            runIo { CgmPortalClient.ensureDepotMap(webUserAgent) }
                         }
                     } else if (hasLogin) {
                         updateBrowserStatus("Enter credentials + CAPTCHA and tap Login.")
@@ -490,15 +506,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnPaste.setOnClickListener {
-            val clip = runCatching {
-                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                clipboard?.primaryClip
-            }.getOrNull()
-            val clipText = if (clip != null && clip.itemCount > 0) {
-                runCatching { clip.getItemAt(0)?.coerceToText(this)?.toString().orEmpty() }.getOrDefault("")
-            } else {
-                ""
-            }
+            val clipText = readClipboardText()
             if (clipText.isBlank()) {
                 Toast.makeText(this, "Clipboard is empty", Toast.LENGTH_SHORT).show()
             } else {
@@ -510,9 +518,27 @@ class MainActivity : AppCompatActivity() {
             binding.etLookupImei.setText("")
             binding.etLookupImei.error = null
             binding.etGpsBullInput.setText("")
-            binding.etVehicleRegMain.setText("")
             prefs.clearPendingLookupImei()
             refreshBotCaptureStatus()
+        }
+
+        binding.btnVehiclePaste.setOnClickListener {
+            val clipText = readClipboardText().trim()
+            if (clipText.isBlank()) {
+                Toast.makeText(this, "Clipboard is empty", Toast.LENGTH_SHORT).show()
+            } else {
+                binding.etVehicleRegMain.setText(clipText.uppercase(Locale.US))
+                binding.etVehicleRegMain.setSelection(binding.etVehicleRegMain.text?.length ?: 0)
+            }
+        }
+
+        binding.btnVehicleClear.setOnClickListener {
+            binding.etVehicleRegMain.setText("")
+            binding.etVehicleRegMain.error = null
+        }
+
+        binding.btnCopySims.setOnClickListener {
+            copyParsedSimsToClipboard()
         }
 
         binding.btnFetchGpsBull.setOnClickListener {
@@ -746,9 +772,12 @@ class MainActivity : AppCompatActivity() {
             runUi {
                 setActionButtonsEnabled(true)
                 if (sessionCheck.sessionExpired) {
+                    prefs.appendLog("SESSION", "Precheck", "EXPIRED", sessionCheck.error)
+                    refreshAuditLogs()
                     updateSessionBadge(false)
                     promptLoginAndResume(PendingResumeKind.DEVICE_QUEUE)
                 } else {
+                    lastKeepAliveOkMs = System.currentTimeMillis()
                     updateSessionBadge(true)
                     processNextDevice()
                 }
@@ -756,14 +785,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun promptLoginAndResume(kind: PendingResumeKind) {
+    private fun promptLoginAndResume(kind: PendingResumeKind, forceReloadLogin: Boolean = true) {
         if (!isUiAlive()) return
         pendingResumeKind = kind
         updateBrowserStatus("Please solve CAPTCHA & Login — automation runs right after!")
         setLastStatus("Login + CAPTCHA required. Switched to Portal Browser.")
         binding.bottomNav.selectedItemId = R.id.nav_browser
         val cur = activeWebView?.url.orEmpty()
-        if (!cur.contains("vtmscgm.gujarat.gov.in")) {
+        if (forceReloadLogin || !cur.contains("vtmscgm.gujarat.gov.in")) {
             activeWebView?.loadUrl(PortalScripts.BASE_URL)
         }
         Toast.makeText(this, "Enter CAPTCHA & tap Login. Automation will resume automatically.", Toast.LENGTH_LONG).show()
@@ -779,9 +808,12 @@ class MainActivity : AppCompatActivity() {
             runUi {
                 if (sessionCheck.sessionExpired) {
                     pendingResumeKind = kind
+                    prefs.appendLog("SESSION", "Resume", "EXPIRED", sessionCheck.error)
+                    refreshAuditLogs()
                     updateSessionBadge(false)
                     return@runUi
                 }
+                lastKeepAliveOkMs = System.currentTimeMillis()
                 updateSessionBadge(true)
                 binding.bottomNav.selectedItemId = R.id.nav_automation
                 when (kind) {
@@ -856,6 +888,7 @@ class MainActivity : AppCompatActivity() {
                 setActionButtonsEnabled(true)
                 when (res.status) {
                     PortalSubmitResult.Status.SUBMITTED -> {
+                        lastKeepAliveOkMs = System.currentTimeMillis()
                         prefs.appendLog("DEVICE", dev.imei, "SUBMITTED", res.message)
                         refreshAuditLogs()
                         setLastStatus("Device ${dev.imei} added! Checking Vehicle Master...")
@@ -863,6 +896,7 @@ class MainActivity : AppCompatActivity() {
                         runVehiclePreflight(dev.imei, dev.vehicleReg)
                     }
                     PortalSubmitResult.Status.ALREADY_EXISTS -> {
+                        lastKeepAliveOkMs = System.currentTimeMillis()
                         prefs.appendLog("DEVICE", dev.imei, "ALREADY_EXISTS", res.message)
                         refreshAuditLogs()
                         showPersistentAlreadyAddedBanner(
@@ -874,6 +908,8 @@ class MainActivity : AppCompatActivity() {
                     }
                     PortalSubmitResult.Status.SESSION_EXPIRED -> {
                         pendingDevices.add(0, dev)
+                        prefs.appendLog("SESSION", "Device ${dev.imei}", "EXPIRED", res.message)
+                        refreshAuditLogs()
                         updateSessionBadge(false)
                         promptLoginAndResume(PendingResumeKind.DEVICE_QUEUE)
                     }
@@ -918,6 +954,8 @@ class MainActivity : AppCompatActivity() {
             if (devListRes.sessionExpired) {
                 runUi {
                     setActionButtonsEnabled(true)
+                    prefs.appendLog("SESSION", "Vehicle preflight", "EXPIRED", devListRes.error)
+                    refreshAuditLogs()
                     updateSessionBadge(false)
                     promptLoginAndResume(PendingResumeKind.VEHICLE_PREFLIGHT)
                 }
@@ -931,6 +969,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 return@runIo
             }
+            lastKeepAliveOkMs = System.currentTimeMillis()
 
             val deviceSrNoVal = devListRes.imeiToDeviceSrNo[cleanImei]
             if (deviceSrNoVal.isNullOrEmpty()) {
@@ -951,6 +990,8 @@ class MainActivity : AppCompatActivity() {
             if (depotRes.sessionExpired) {
                 runUi {
                     setActionButtonsEnabled(true)
+                    prefs.appendLog("SESSION", "District list", "EXPIRED", depotRes.error)
+                    refreshAuditLogs()
                     updateSessionBadge(false)
                     promptLoginAndResume(PendingResumeKind.VEHICLE_PREFLIGHT)
                 }
@@ -1067,6 +1108,7 @@ class MainActivity : AppCompatActivity() {
                 setActionButtonsEnabled(true)
                 when (res.status) {
                     PortalSubmitResult.Status.SUBMITTED -> {
+                        lastKeepAliveOkMs = System.currentTimeMillis()
                         prefs.appendLog("VEHICLE", "${entry.vehicleReg} (${entry.imei})", "SUBMITTED", "$depotDisplay — ${res.message}")
                         refreshAuditLogs()
                         setLastStatus("Vehicle ${entry.vehicleReg} ($depotDisplay) saved!")
@@ -1074,6 +1116,7 @@ class MainActivity : AppCompatActivity() {
                         processNextDevice()
                     }
                     PortalSubmitResult.Status.ALREADY_REGISTERED -> {
+                        lastKeepAliveOkMs = System.currentTimeMillis()
                         activeBatchRunning = false
                         prefs.appendLog("VEHICLE", "${entry.vehicleReg} (${entry.imei})", "ALREADY_REGISTERED", res.message)
                         refreshAuditLogs()
@@ -1087,6 +1130,8 @@ class MainActivity : AppCompatActivity() {
                     PortalSubmitResult.Status.SESSION_EXPIRED -> {
                         pendingVehicleOnlyImei = entry.imei
                         pendingVehicleOnlyReg = entry.vehicleReg
+                        prefs.appendLog("SESSION", "Vehicle ${entry.vehicleReg}", "EXPIRED", res.message)
+                        refreshAuditLogs()
                         updateSessionBadge(false)
                         promptLoginAndResume(PendingResumeKind.VEHICLE_PREFLIGHT)
                     }
@@ -1192,14 +1237,25 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun refreshSessionStatusAsync(quiet: Boolean) {
+    private fun triggerKeepAlivePing(quiet: Boolean) {
+        if (keepAliveInFlight || isActivityClosing) return
+        keepAliveInFlight = true
         val scheduled = runIo {
             try {
-                val res = CgmPortalClient.fetchUnassignedDevices(webUserAgent)
+                val res = CgmPortalClient.pingKeepAlive(webUserAgent)
+                if (res.ok) {
+                    lastKeepAliveOkMs = System.currentTimeMillis()
+                }
                 runUi {
-                    updateSessionBadge(!res.sessionExpired && res.ok)
-                    if (!quiet && res.sessionExpired) {
-                        setLastStatus("Session expired — open Portal Browser to solve CAPTCHA.")
+                    if (res.ok) {
+                        updateSessionBadge(true)
+                    } else if (res.sessionExpired) {
+                        updateSessionBadge(false)
+                        prefs.appendLog("SESSION", "Keep-alive", "EXPIRED", res.error)
+                        refreshAuditLogs()
+                        if (!quiet) {
+                            setLastStatus("Session expired — open Portal Browser to solve CAPTCHA.")
+                        }
                     }
                 }
             } finally {
@@ -1209,6 +1265,45 @@ class MainActivity : AppCompatActivity() {
         if (!scheduled) {
             keepAliveInFlight = false
         }
+    }
+
+    private fun readClipboardText(): String {
+        val clip = runCatching {
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            clipboard?.primaryClip
+        }.getOrNull()
+        return if (clip != null && clip.itemCount > 0) {
+            runCatching { clip.getItemAt(0)?.coerceToText(this)?.toString().orEmpty() }.getOrDefault("")
+        } else {
+            ""
+        }
+    }
+
+    private fun copyParsedSimsToClipboard() {
+        val rawText = binding.etGpsBullInput.text?.toString().orEmpty()
+        val parsed = runCatching { GpsBullParser.parseDevices(rawText) }
+        if (parsed.isFailure) {
+            Toast.makeText(
+                this,
+                parsed.exceptionOrNull()?.message ?: "Paste valid GPSBull details first",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+        val devices = parsed.getOrThrow()
+        val text = GpsBullParser.formatSimSequence(devices)
+        if (text.isBlank()) {
+            Toast.makeText(this, "No SIM numbers found to copy", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        clipboard?.setPrimaryClip(ClipData.newPlainText("CGM SIM Numbers", text))
+        val msg = if (devices.size == 1) {
+            "Copied SIM 1 & SIM 2: ${devices[0].esim1Number}, ${devices[0].esim2Number}"
+        } else {
+            "Copied ${devices.size * 2} SIM numbers in sequence!"
+        }
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
     }
 
     private fun updateSessionBadge(loggedIn: Boolean) {
@@ -1229,8 +1324,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun getAppVersionName(): String {
         return runCatching {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.6.0"
-        }.getOrDefault("2.6.0")
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.7.0"
+        }.getOrDefault("2.7.0")
     }
 
     private fun checkForUpdatesAutomatically() {
@@ -1704,6 +1799,7 @@ class MainActivity : AppCompatActivity() {
             }
             Ipv4TunnelProxy.stop()
         }
+        keepAliveScheduler.shutdownNow()
         ioExecutor.shutdownNow()
         super.onDestroy()
     }
