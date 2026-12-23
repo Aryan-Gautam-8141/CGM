@@ -301,4 +301,64 @@ class TraxSmartVentelTest {
         assertFalse(ambiguous.ok)
         assertTrue(ambiguous.error.contains("Multiple SIMs"))
     }
+
+    @Test
+    fun parsesExactVentelLoginAndRefreshTokenShapes() {
+        val futureIso = java.time.Instant.now().plusSeconds(3600).toString()
+        val refreshIso = java.time.Instant.now().plusSeconds(86400 * 30L).toString()
+
+        // Exact POST /v1/auth/login response shape: data.token.{access,refresh}
+        val loginJson = """
+            {
+              "success": true,
+              "message": "Login successful",
+              "data": {
+                "user": {"id": "u1"},
+                "role": {"name": "ADMIN"},
+                "token": {
+                  "access": {"token": "hdr.access.sig", "expires": "$futureIso"},
+                  "refresh": {"token": "hdr.refresh.sig", "expires": "$refreshIso"}
+                }
+              }
+            }
+        """.trimIndent()
+        val loginParsed = VentelClient.parseTokenBundle(loginJson, fallbackRefresh = "")
+        assertNotNull(loginParsed)
+        assertEquals("hdr.access.sig", loginParsed!!.accessToken)
+        assertEquals("hdr.refresh.sig", loginParsed.refreshToken)
+        assertTrue(loginParsed.isAccessValid())
+        assertTrue(loginParsed.isRefreshValid())
+
+        // Exact POST /v1/auth/refresh-tokens response shape: data.{access,refresh?}
+        val refreshWithoutNewRefresh = """
+            {
+              "success": true,
+              "data": {
+                "access": {"token": "hdr.newaccess.sig", "expires": "$futureIso"}
+              }
+            }
+        """.trimIndent()
+        val refreshParsed = VentelClient.parseTokenBundle(refreshWithoutNewRefresh, fallbackRefresh = "old.refresh.sig")
+        assertNotNull(refreshParsed)
+        assertEquals("hdr.newaccess.sig", refreshParsed!!.accessToken)
+        assertEquals("old.refresh.sig", refreshParsed.refreshToken)
+        assertTrue(refreshParsed.isAccessValid())
+
+        // Rejected when success=false even on HTTP 200
+        assertNull(
+            VentelClient.parseTokenBundle(
+                """{"success":false,"message":"Bad creds","data":{"token":{"access":{"token":"x"}}}}""",
+                fallbackRefresh = ""
+            )
+        )
+
+        // Safe diagnostic key summary exposes only key names, never values
+        val diag = VentelClient.describeTokenStructureKeys(
+            """{"success":true,"data":{"weirdSecretField":"SUPER_SECRET_VALUE","nested":{"secret":"NOPE"}}}"""
+        )
+        assertTrue(diag.contains("root=[data,success]"))
+        assertTrue(diag.contains("data=[nested,weirdSecretField]"))
+        assertFalse(diag.contains("SUPER_SECRET_VALUE"))
+        assertFalse(diag.contains("NOPE"))
+    }
 }

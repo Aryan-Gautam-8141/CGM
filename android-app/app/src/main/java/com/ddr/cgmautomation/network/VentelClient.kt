@@ -9,6 +9,7 @@ import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.time.Instant
 import java.util.Base64
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
@@ -381,7 +382,7 @@ object VentelClient {
             return@runCatching AuthResult(error = "Refresh HTTP ${res.code}")
         }
         val cache = parseTokenBundle(res.body, fallbackRefresh = refreshToken)
-            ?: return@runCatching AuthResult(error = "Refresh response missing token")
+            ?: return@runCatching AuthResult(error = "Refresh response missing token (${describeTokenStructureKeys(res.body)})")
         tokenStore.saveTokens(slot, cache)
         AuthResult(token = cache.accessToken)
     }.getOrElse { err ->
@@ -401,31 +402,84 @@ object VentelClient {
             val detail = if (serverMsg.isNotEmpty()) "Login failed (HTTP ${res.code}: ${serverMsg.take(80)})" else "Login failed (HTTP ${res.code})"
             return@runCatching AuthResult(error = detail)
         }
+        val rootObj = runCatching { JSONObject(res.body) }.getOrNull()
+        if (rootObj != null && !rootObj.optBoolean("success", true)) {
+            val msg = rootObj.optString("message", "").trim().ifEmpty { "Login failed." }
+            return@runCatching AuthResult(error = "Login failed (${msg.take(80)})")
+        }
         val cache = parseTokenBundle(res.body, fallbackRefresh = "")
-            ?: return@runCatching AuthResult(error = "Login response missing token")
+            ?: return@runCatching AuthResult(error = "Login response missing token (${describeTokenStructureKeys(res.body)})")
         tokenStore.saveTokens(account.slot, cache)
         AuthResult(token = cache.accessToken)
     }.getOrElse { err ->
         AuthResult(error = err.message ?: "Login network error")
     }
 
+    private fun parseExpiresFieldMs(obj: JSONObject?): Long? {
+        if (obj == null || !obj.has("expires") || obj.isNull("expires")) return null
+        val num = obj.optLong("expires", Long.MIN_VALUE)
+        if (num != Long.MIN_VALUE && num > 0L) {
+            return if (num < 10_000_000_000L) num * 1000L else num
+        }
+        val raw = obj.optString("expires", "").trim()
+        if (raw.isEmpty()) return null
+        return runCatching { Instant.parse(raw).toEpochMilli() }.getOrNull()
+    }
+
+    // Returns only JSON key names (never values) to diagnose auth schema drift safely.
+    internal fun describeTokenStructureKeys(jsonBody: String): String {
+        val root = runCatching { JSONObject(jsonBody) }.getOrNull() ?: return "non-json"
+        fun keysOf(o: JSONObject): String =
+            o.keys().asSequence().toList().sorted().take(12).joinToString(",")
+        val data = root.optJSONObject("data")
+        val tokenObj = data?.optJSONObject("token") ?: data?.optJSONObject("tokens")
+        return buildString {
+            append("root=[")
+            append(keysOf(root))
+            append("]")
+            if (data != null) {
+                append(" data=[")
+                append(keysOf(data))
+                append("]")
+            }
+            if (tokenObj != null) {
+                append(" token=[")
+                append(keysOf(tokenObj))
+                append("]")
+            }
+        }
+    }
+
     internal fun parseTokenBundle(jsonBody: String, fallbackRefresh: String): VentelTokenCache? {
         val root = runCatching { JSONObject(jsonBody) }.getOrNull() ?: return null
-        val data = root.optJSONObject("data") ?: return null
-        val tokensObj = data.optJSONObject("tokens") ?: data
-        val accessObj = tokensObj.optJSONObject("access")
-        val refreshObj = tokensObj.optJSONObject("refresh")
+        if (!root.optBoolean("success", true)) return null
+        val data = root.optJSONObject("data") ?: root
+        // Ventel /v1/auth/login returns data.token.{access,refresh};
+        // /v1/auth/refresh-tokens returns data.{access,refresh?} directly.
+        val container = data.optJSONObject("token")
+            ?: data.optJSONObject("tokens")
+            ?: data
+        val accessObj = container.optJSONObject("access")
+            ?: data.optJSONObject("access")
+        val refreshObj = container.optJSONObject("refresh")
+            ?: data.optJSONObject("refresh")
         val accessToken = accessObj?.optString("token", "")
             ?.takeIf { it.isNotBlank() }
-            ?: tokensObj.optString("accessToken", "").takeIf { it.isNotBlank() }
+            ?: container.optString("accessToken", "").takeIf { it.isNotBlank() }
+            ?: data.optString("accessToken", "").takeIf { it.isNotBlank() }
             ?: return null
         val refreshToken = refreshObj?.optString("token", "")
             ?.takeIf { it.isNotBlank() }
-            ?: tokensObj.optString("refreshToken", "").takeIf { it.isNotBlank() }
+            ?: container.optString("refreshToken", "").takeIf { it.isNotBlank() }
+            ?: data.optString("refreshToken", "").takeIf { it.isNotBlank() }
             ?: fallbackRefresh
-        val accessExp = decodeJwtExpiryMs(accessToken, 23L * 3600L * 1000L)
+        val accessFallbackOffset = 23L * 3600L * 1000L
+        val refreshFallbackOffset = 89L * 24L * 3600L * 1000L
+        val accessExp = parseExpiresFieldMs(accessObj)
+            ?: decodeJwtExpiryMs(accessToken, accessFallbackOffset)
         val refreshExp = if (refreshToken.isNotBlank()) {
-            decodeJwtExpiryMs(refreshToken, 89L * 24L * 3600L * 1000L)
+            parseExpiresFieldMs(refreshObj)
+                ?: decodeJwtExpiryMs(refreshToken, refreshFallbackOffset)
         } else {
             0L
         }

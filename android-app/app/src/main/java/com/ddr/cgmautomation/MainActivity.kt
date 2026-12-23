@@ -2408,8 +2408,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun getAppVersionName(): String {
         return runCatching {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "3.1.0"
-        }.getOrDefault("3.1.0")
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "3.1.1"
+        }.getOrDefault("3.1.1")
     }
 
     private fun checkForUpdatesAutomatically() {
