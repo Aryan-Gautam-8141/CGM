@@ -569,6 +569,7 @@ object CgmPortalClient {
             "2" -> PortalSubmitResult(PortalSubmitResult.Status.ALREADY_REGISTERED, code, "Vehicle already exists.")
             "4" -> PortalSubmitResult(PortalSubmitResult.Status.ALREADY_REGISTERED, code, "DeviceId Already Mapped with other Vehicle.")
             "5" -> PortalSubmitResult(PortalSubmitResult.Status.ERROR, code, "Please select a reason before disabling the vehicle.")
+            "6" -> PortalSubmitResult(PortalSubmitResult.Status.ERROR, code, "The selected device has been deleted from the portal.")
             "3" -> PortalSubmitResult(PortalSubmitResult.Status.ERROR, code, "Vehicle could not be inserted.")
             "0" -> PortalSubmitResult(PortalSubmitResult.Status.ERROR, code, "Something went wrong, please try again later.")
             else -> PortalSubmitResult(PortalSubmitResult.Status.ERROR, code, "Unexpected portal status ($code): ${jsonStr.take(200)}")

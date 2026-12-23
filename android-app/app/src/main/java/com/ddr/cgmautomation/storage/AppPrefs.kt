@@ -20,14 +20,67 @@ class AppPrefs(context: Context) {
 
     @Volatile
     private var inMemoryToken: String? = null
+    private val secretMemoryCache = mutableMapOf<String, String>()
 
     var autoSubmit: Boolean
         get() = prefs.getBoolean("auto_submit", false)
         set(value) = prefs.edit().putBoolean("auto_submit", value).apply()
 
+    var deviceMode: String
+        get() = prefs.getString(KEY_DEVICE_MODE, MODE_GPSBULL).orEmpty().ifBlank { MODE_GPSBULL }
+        set(value) = prefs.edit().putString(KEY_DEVICE_MODE, if (value == MODE_TRAXSMART) MODE_TRAXSMART else MODE_GPSBULL).apply()
+
     var githubToken: String
         get() = readToken()
         set(value) = saveToken(value.trim())
+
+    fun getVentelPhone(slot: Int): String = synchronized(prefsLock) {
+        prefs.getString("${KEY_VENTEL_PHONE_PREFIX}$slot", "").orEmpty().trim()
+    }
+
+    fun setVentelPhone(slot: Int, phone: String) = synchronized(prefsLock) {
+        val clean = phone.trim()
+        val prev = prefs.getString("${KEY_VENTEL_PHONE_PREFIX}$slot", "").orEmpty().trim()
+        prefs.edit().putString("${KEY_VENTEL_PHONE_PREFIX}$slot", clean).apply()
+        if (prev != clean) {
+            saveEncryptedSecret("${KEY_VENTEL_TOKEN_PREFIX}$slot", "")
+        }
+    }
+
+    fun getVentelPassword(slot: Int): String = readEncryptedSecret("${KEY_VENTEL_PASS_PREFIX}$slot")
+
+    fun setVentelPassword(slot: Int, password: String) = synchronized(prefsLock) {
+        val clean = password.trim()
+        val prev = readEncryptedSecret("${KEY_VENTEL_PASS_PREFIX}$slot")
+        saveEncryptedSecret("${KEY_VENTEL_PASS_PREFIX}$slot", clean)
+        if (prev != clean) {
+            saveEncryptedSecret("${KEY_VENTEL_TOKEN_PREFIX}$slot", "")
+        }
+    }
+
+    fun loadVentelTokens(slot: Int): String = readEncryptedSecret("${KEY_VENTEL_TOKEN_PREFIX}$slot")
+
+    fun saveVentelTokens(slot: Int, json: String) = saveEncryptedSecret("${KEY_VENTEL_TOKEN_PREFIX}$slot", json)
+
+    private fun readEncryptedSecret(key: String): String = synchronized(prefsLock) {
+        secretMemoryCache[key]?.let { return@synchronized it }
+        val encrypted = prefs.getString(key, null)
+        val decrypted = if (!encrypted.isNullOrBlank()) decryptFromStorage(encrypted).orEmpty() else ""
+        secretMemoryCache[key] = decrypted
+        decrypted
+    }
+
+    private fun saveEncryptedSecret(key: String, value: String) = synchronized(prefsLock) {
+        secretMemoryCache[key] = value
+        if (value.isEmpty()) {
+            prefs.edit().remove(key).apply()
+            return@synchronized
+        }
+        val encrypted = encryptForStorage(value)
+        if (encrypted != null) {
+            prefs.edit().putString(key, encrypted).apply()
+        }
+    }
 
     private fun readToken(): String = synchronized(prefsLock) {
         inMemoryToken?.let { return it }
@@ -208,6 +261,12 @@ class AppPrefs(context: Context) {
         private const val AES_GCM_TRANSFORMATION = "AES/GCM/NoPadding"
         private const val KEY_TOKEN_ENC = "github_token_enc"
         private const val KEY_TOKEN_LEGACY = "github_token"
+        private const val KEY_DEVICE_MODE = "device_mode"
+        const val MODE_GPSBULL = "GPSBULL"
+        const val MODE_TRAXSMART = "TRAXSMART"
+        private const val KEY_VENTEL_PHONE_PREFIX = "ventel_phone_"
+        private const val KEY_VENTEL_PASS_PREFIX = "ventel_pass_enc_"
+        private const val KEY_VENTEL_TOKEN_PREFIX = "ventel_token_enc_"
         private const val KEY_AUDIT_LOGS = "audit_logs"
         private const val KEY_PENDING_LOOKUP_IMEI = "pending_lookup_imei"
         private const val KEY_PENDING_LOOKUP_AT = "pending_lookup_at"

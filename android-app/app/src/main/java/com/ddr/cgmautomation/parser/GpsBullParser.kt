@@ -247,7 +247,8 @@ object GpsBullParser {
         rawReg: String,
         rawImei: String,
         rtoMapping: RtoMapping,
-        today: LocalDate = LocalDate.now()
+        today: LocalDate = LocalDate.now(),
+        includeOptionalServiceType: Boolean = true
     ): VehicleEntry {
         val reg = normalizeVehicleReg(rawReg)
         val imei = rawImei.replace(Regex("\\s+"), "")
@@ -263,6 +264,8 @@ object GpsBullParser {
             rtoOffice = districtInfo.rtoOffice,
             districtName = districtInfo.district,
             districtAliases = districtInfo.aliases,
+            serviceTypeName = if (includeOptionalServiceType) "Mineral Carrying" else "(blank)",
+            serviceTypeValue = if (includeOptionalServiceType) "1" else "",
             installDate = dates.installDate,
             warrantyEndDate = dates.warrantyEndDate,
             installParts = dates.installParts,

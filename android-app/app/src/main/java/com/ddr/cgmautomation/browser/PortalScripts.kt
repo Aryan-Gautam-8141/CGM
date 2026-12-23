@@ -143,7 +143,7 @@ object PortalScripts {
         """.trimIndent()
     }
 
-    fun installManualAutoDefaultsHookJs(dates: InstallWarrantyDates): String {
+    fun installManualAutoDefaultsHookJs(dates: InstallWarrantyDates, isTraxSmart: Boolean = false): String {
         val cfg = JSONObject().apply {
             put("installYear", dates.installParts.year)
             put("installMonth", dates.installParts.month)
@@ -151,16 +151,19 @@ object PortalScripts {
             put("warrantyYear", dates.warrantyParts.year)
             put("warrantyMonth", dates.warrantyParts.month)
             put("warrantyDay", dates.warrantyParts.day)
+            put("modelValue", if (isTraxSmart) "129" else "102")
+            put("fillServiceType", !isTraxSmart)
         }.toString()
 
         return """
             (function() {
+                window.__cgmDefaultsCfg = $cfg;
                 if (window.__cgmDefaultsHookInstalled) return;
                 window.__cgmDefaultsHookInstalled = true;
-                var dCfg = $cfg;
 
                 function tryPrefillStaticModal() {
                     try {
+                        var dCfg = window.__cgmDefaultsCfg || {};
                         var $ = window.jQuery;
                         if (!$) return;
                         var modal = document.querySelector('.k-edit-form-container');
@@ -185,7 +188,7 @@ object PortalScripts {
                         };
 
                         if ($('#Device_Id').length && $('#ModelId').data('kendoDropDownList') && $('#Type').data('kendoDropDownList')) {
-                            if (!setDrop('#ModelId', '102') || !setDrop('#Type', '3')) return;
+                            if (!setDrop('#ModelId', dCfg.modelValue || '102') || !setDrop('#Type', '3')) return;
                             var s = document.querySelector('#SerialNo');
                             if (s) {
                                 s.value = '';
@@ -194,7 +197,8 @@ object PortalScripts {
                             modal.dataset.cgmPrefilled = '1';
                         } else if ($('#VehicleRegNo').length && $('#BusTypeID').data('kendoDropDownList') && $('#InstallDate').data('kendoDatePicker')) {
                             if (!setDrop('#BusTypeID', '36') || !setDrop('#MakerId', '46') ||
-                                !setDrop('#Fule_type_id', '8') || !setDrop('#ServiceTypeId', '1') ||
+                                !setDrop('#Fule_type_id', '8') ||
+                                (dCfg.fillServiceType && !setDrop('#ServiceTypeId', '1')) ||
                                 !setDate('#InstallDate', dCfg.installYear, dCfg.installMonth, dCfg.installDay) ||
                                 !setDate('#WarrantyEndDate', dCfg.warrantyYear, dCfg.warrantyMonth, dCfg.warrantyDay)) return;
                             modal.dataset.cgmPrefilled = '1';

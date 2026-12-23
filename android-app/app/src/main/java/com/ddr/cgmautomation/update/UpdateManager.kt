@@ -36,7 +36,7 @@ data class UpdateInfo(
 object UpdateManager {
     const val GITHUB_RELEASES_WEB_URL = "https://github.com/ddrchromebook-tech/CGM/releases"
     private const val GITHUB_LATEST_API = "https://api.github.com/repos/ddrchromebook-tech/CGM/releases/latest"
-    private const val MAX_APK_BYTES = 50L * 1024L * 1024L
+    private const val MAX_APK_BYTES = 80L * 1024L * 1024L
     private const val MIN_APK_BYTES = 1024L
     private const val MAX_REDIRECTS = 5
     private val downloadInProgress = AtomicBoolean(false)
@@ -224,7 +224,7 @@ object UpdateManager {
                     }
                     val contentLength = conn.contentLengthLong
                     if (contentLength > MAX_APK_BYTES) {
-                        throw IllegalStateException("Update file exceeds maximum allowed size (50 MB).")
+                        throw IllegalStateException("Update file exceeds maximum allowed size (80 MB).")
                     }
 
                     var totalBytes = 0L
@@ -237,7 +237,7 @@ object UpdateManager {
                                 if (n <= 0) break
                                 totalBytes += n
                                 if (totalBytes > MAX_APK_BYTES) {
-                                    throw IllegalStateException("Update download exceeded maximum allowed size (50 MB).")
+                                    throw IllegalStateException("Update download exceeded maximum allowed size (80 MB).")
                                 }
                                 output.write(buf, 0, n)
                                 if (onProgress != null && contentLength > 0L) {

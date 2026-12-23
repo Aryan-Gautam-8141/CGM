@@ -40,11 +40,14 @@ import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.webkit.ProxyConfig
@@ -60,8 +63,15 @@ import com.ddr.cgmautomation.model.VehicleEntry
 import com.ddr.cgmautomation.network.CgmPortalClient
 import com.ddr.cgmautomation.network.Ipv4TunnelProxy
 import com.ddr.cgmautomation.network.PortalSubmitResult
+import com.ddr.cgmautomation.network.VentelAccountConfig
+import com.ddr.cgmautomation.network.VentelClient
+import com.ddr.cgmautomation.network.VentelTokenCache
+import com.ddr.cgmautomation.network.VentelTokenStore
 import com.ddr.cgmautomation.parser.GpsBullParser
 import com.ddr.cgmautomation.parser.RtoMapping
+import com.ddr.cgmautomation.parser.TraxSmartParser
+import com.ddr.cgmautomation.parser.VentelSimLookupResult
+import com.ddr.cgmautomation.scanner.TraxSmartScanner
 import com.ddr.cgmautomation.service.CapturedBotBlock
 import com.ddr.cgmautomation.service.GpsBullBotBridge
 import com.ddr.cgmautomation.service.GpsBullBotMatcher
@@ -70,6 +80,7 @@ import com.ddr.cgmautomation.storage.AppPrefs
 import com.ddr.cgmautomation.update.UpdateInfo
 import com.ddr.cgmautomation.update.UpdateManager
 import org.json.JSONObject
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -130,6 +141,55 @@ class MainActivity : AppCompatActivity() {
     private val hideAlertBannerRunnable = Runnable { dismissTopAlertBanner() }
     private var hasAutoCheckedUpdate: Boolean = false
     private var hasShownAutoUpdateDialog: Boolean = false
+    private var lastVentelResult: VentelSimLookupResult? = null
+    private var currentScanTempFile: File? = null
+    private var pendingCameraImageUri: Uri? = null
+    private var traxLookupInFlight: Boolean = false
+
+    private val ventelTokenStore = object : VentelTokenStore {
+        override fun loadTokens(slot: Int): VentelTokenCache =
+            VentelTokenCache.fromJson(prefs.loadVentelTokens(slot))
+
+        override fun saveTokens(slot: Int, cache: VentelTokenCache) {
+            prefs.saveVentelTokens(slot, cache.toJson())
+        }
+
+        override fun clearTokens(slot: Int) {
+            prefs.saveVentelTokens(slot, "")
+        }
+    }
+
+    private val cameraPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            launchCameraScanInternal()
+        } else {
+            Toast.makeText(this, "Camera permission is required to scan TraxSmart labels.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private val takePictureLauncher = registerForActivityResult(
+        ActivityResultContracts.TakePicture()
+    ) { success ->
+        val uri = pendingCameraImageUri
+        val tempFile = currentScanTempFile
+        pendingCameraImageUri = null
+        currentScanTempFile = null
+        if (success && uri != null) {
+            scanTraxSmartImage(uri, cleanupFile = tempFile)
+        } else {
+            runCatching { tempFile?.delete() }
+        }
+    }
+
+    private val pickGalleryLauncher = registerForActivityResult(
+        ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            scanTraxSmartImage(uri, cleanupFile = null)
+        }
+    }
 
     companion object {
         private const val LEGACY_ALERT_CHANNEL_ID = "cgm_already_added_alerts"
@@ -643,7 +703,10 @@ class MainActivity : AppCompatActivity() {
 
                 if (lowerUrl.contains("/devicemaster/") || lowerUrl.contains("/vehiclemaster/")) {
                     val dates = GpsBullParser.computeInstallAndWarrantyDates()
-                    view?.evaluateJavascript(PortalScripts.installManualAutoDefaultsHookJs(dates), null)
+                    view?.evaluateJavascript(
+                        PortalScripts.installManualAutoDefaultsHookJs(dates, isTraxSmart = isTraxSmartMode()),
+                        null
+                    )
                 }
 
                 view?.evaluateJavascript(PortalScripts.checkLoginStateJs()) { raw ->
@@ -870,6 +933,67 @@ class MainActivity : AppCompatActivity() {
         binding.tvAppVersion.text = "App Updates (v$currentVersion)"
         binding.etGithubToken.setText(prefs.githubToken)
         binding.switchAutoSubmit.isChecked = prefs.autoSubmit
+        loadVentelSettingsIntoUi()
+        applyDeviceModeUi(prefs.deviceMode, resetPreview = true)
+
+        binding.toggleDeviceMode.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            val mode = if (checkedId == R.id.btnModeTraxSmart) AppPrefs.MODE_TRAXSMART else AppPrefs.MODE_GPSBULL
+            if (prefs.deviceMode != mode) {
+                prefs.deviceMode = mode
+                applyDeviceModeUi(mode, resetPreview = true)
+                val dates = GpsBullParser.computeInstallAndWarrantyDates()
+                activeWebView?.evaluateJavascript(
+                    PortalScripts.installManualAutoDefaultsHookJs(dates, isTraxSmart = mode == AppPrefs.MODE_TRAXSMART),
+                    null
+                )
+            }
+        }
+
+        binding.btnTraxScanCamera.setOnClickListener {
+            startTraxSmartCameraScan()
+        }
+
+        binding.btnTraxImportGallery.setOnClickListener {
+            pickGalleryLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+        }
+
+        binding.btnTraxFetchVentel.setOnClickListener {
+            fetchVentelSimDetailsAsync(onReady = null)
+        }
+
+        binding.btnTraxClear.setOnClickListener {
+            binding.etTraxImei.setText("")
+            binding.etTraxIccid.setText("")
+            binding.etTraxImei.error = null
+            binding.etTraxIccid.error = null
+            lastVentelResult = null
+            binding.tvTraxLookupStatus.setTextColor(getColor(R.color.cgm_muted))
+            binding.tvTraxLookupStatus.text = "Model: TSINDIA140-4G | Type: GPS | Serial: (blank) | Optional vehicle fields: (blank)"
+            updateTraxSmartPreview()
+        }
+
+        binding.btnSaveVentelAccounts.setOnClickListener {
+            saveVentelSettingsFromUi()
+        }
+
+        val traxWatcher = object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                val curIccid = binding.etTraxIccid.text?.toString().orEmpty().trim().uppercase(Locale.US)
+                val curImei = binding.etTraxImei.text?.toString().orEmpty().trim()
+                val prev = lastVentelResult
+                if (prev != null && prev.iccid.isNotEmpty() && curIccid != prev.iccid && curImei != prev.imei) {
+                    lastVentelResult = null
+                }
+                if (isTraxSmartMode()) {
+                    updateTraxSmartPreview()
+                }
+            }
+        }
+        binding.etTraxImei.addTextChangedListener(traxWatcher)
+        binding.etTraxIccid.addTextChangedListener(traxWatcher)
 
         binding.toolbar.setOnMenuItemClickListener { item ->
             if (item.itemId == R.id.action_check_updates) {
@@ -936,7 +1060,11 @@ class MainActivity : AppCompatActivity() {
         }
 
         val refreshInputPreview = {
-            updateParsedPreview(binding.etGpsBullInput.text?.toString().orEmpty())
+            if (isTraxSmartMode()) {
+                updateTraxSmartPreview()
+            } else {
+                updateParsedPreview(binding.etGpsBullInput.text?.toString().orEmpty())
+            }
             updateVehicleSectionPreview(binding.etVehicleRegMain.text?.toString().orEmpty())
         }
         binding.etGpsBullInput.addTextChangedListener(object : TextWatcher {
@@ -1057,6 +1185,7 @@ class MainActivity : AppCompatActivity() {
             }
             R.id.nav_settings -> {
                 binding.tabSettings.bringToFront()
+                refreshVentelAccountStatus()
                 refreshAuditLogs()
             }
         }
@@ -1125,7 +1254,265 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun isTraxSmartMode(): Boolean = prefs.deviceMode == AppPrefs.MODE_TRAXSMART
+
+    private fun applyDeviceModeUi(mode: String, resetPreview: Boolean) {
+        val isTrax = mode == AppPrefs.MODE_TRAXSMART
+        val targetBtn = if (isTrax) R.id.btnModeTraxSmart else R.id.btnModeGpsBull
+        if (binding.toggleDeviceMode.checkedButtonId != targetBtn) {
+            binding.toggleDeviceMode.check(targetBtn)
+        }
+        binding.cardGpsBull.visibility = if (isTrax) View.GONE else View.VISIBLE
+        binding.cardTraxSmart.visibility = if (isTrax) View.VISIBLE else View.GONE
+        binding.tvSessionTitle.text = if (isTrax) {
+            "Mobile Portal Session (TraxSmart / Sparkle ID)"
+        } else {
+            "Mobile Portal Session (GPSBull ID)"
+        }
+        binding.tvPreviewTitle.text = if (isTrax) {
+            "TraxSmart Preview (Ventel Primary / Secondary)"
+        } else {
+            "Parsed Mapping Preview (Billing Network)"
+        }
+        if (resetPreview) {
+            if (isTrax) {
+                updateTraxSmartPreview()
+            } else {
+                updateParsedPreview(binding.etGpsBullInput.text?.toString().orEmpty())
+            }
+            updateVehicleSectionPreview(binding.etVehicleRegMain.text?.toString().orEmpty())
+        }
+    }
+
+    private fun loadVentelSettingsIntoUi() {
+        val p1 = prefs.getVentelPhone(1).ifBlank { "7016478441" }
+        val p2 = prefs.getVentelPhone(2).ifBlank { "7046124159" }
+        binding.etVentelPhone1.setText(p1)
+        binding.etVentelPhone2.setText(p2)
+        binding.etVentelPass1.setText(prefs.getVentelPassword(1))
+        binding.etVentelPass2.setText(prefs.getVentelPassword(2))
+        refreshVentelAccountStatus()
+    }
+
+    private fun saveVentelSettingsFromUi() {
+        val p1 = binding.etVentelPhone1.text?.toString().orEmpty().trim()
+        val pw1 = binding.etVentelPass1.text?.toString().orEmpty().trim()
+        val p2 = binding.etVentelPhone2.text?.toString().orEmpty().trim()
+        val pw2 = binding.etVentelPass2.text?.toString().orEmpty().trim()
+
+        prefs.setVentelPhone(1, p1)
+        prefs.setVentelPassword(1, pw1)
+        prefs.setVentelPhone(2, p2)
+        prefs.setVentelPassword(2, pw2)
+        refreshVentelAccountStatus()
+        Toast.makeText(this, "Ventel accounts saved encrypted on device!", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun refreshVentelAccountStatus() {
+        val a1 = prefs.getVentelPhone(1).isNotBlank() && prefs.getVentelPassword(1).isNotBlank()
+        val a2 = prefs.getVentelPhone(2).isNotBlank() && prefs.getVentelPassword(2).isNotBlank()
+        val c1 = VentelTokenCache.fromJson(prefs.loadVentelTokens(1)).isRefreshValid()
+        val c2 = VentelTokenCache.fromJson(prefs.loadVentelTokens(2)).isRefreshValid()
+        val s1 = if (!a1) "Not set" else if (c1) "Ready (token cached)" else "Configured"
+        val s2 = if (!a2) "Not set" else if (c2) "Ready (token cached)" else "Configured"
+        binding.tvVentelAccountStatus.setTextColor(getColor(if (a1 || a2) R.color.cgm_success else R.color.cgm_warning))
+        binding.tvVentelAccountStatus.text = "Account 1: $s1 | Account 2: $s2"
+    }
+
+    private fun getConfiguredVentelAccounts(): List<VentelAccountConfig> = listOf(
+        VentelAccountConfig(1, "Account 1 (4G)", prefs.getVentelPhone(1), prefs.getVentelPassword(1)),
+        VentelAccountConfig(2, "Account 2 (2G)", prefs.getVentelPhone(2), prefs.getVentelPassword(2))
+    )
+
+    private fun startTraxSmartCameraScan() {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            launchCameraScanInternal()
+        } else {
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    private fun launchCameraScanInternal() {
+        runCatching {
+            val scanDir = File(cacheDir, "scans").apply { mkdirs() }
+            val tempFile = File.createTempFile("trax_scan_", ".jpg", scanDir)
+            val uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", tempFile)
+            currentScanTempFile = tempFile
+            pendingCameraImageUri = uri
+            takePictureLauncher.launch(uri)
+        }.onFailure { err ->
+            currentScanTempFile?.delete()
+            currentScanTempFile = null
+            pendingCameraImageUri = null
+            showErrorDialog("Camera Error", err.message ?: "Unable to open camera.")
+        }
+    }
+
+    private fun scanTraxSmartImage(uri: Uri, cleanupFile: File?) {
+        binding.tvTraxLookupStatus.setTextColor(getColor(R.color.cgm_primary))
+        binding.tvTraxLookupStatus.text = "Scanning barcode & label text..."
+        binding.btnTraxScanCamera.isEnabled = false
+        binding.btnTraxImportGallery.isEnabled = false
+
+        TraxSmartScanner.scanImageUri(this, uri) { result ->
+            runCatching { cleanupFile?.delete() }
+            runUi {
+                binding.btnTraxScanCamera.isEnabled = true
+                binding.btnTraxImportGallery.isEnabled = true
+                result.onSuccess { ids ->
+                    if (ids.imei.isNotEmpty()) binding.etTraxImei.setText(ids.imei)
+                    if (ids.iccid.isNotEmpty()) binding.etTraxIccid.setText(ids.iccid)
+                    when {
+                        ids.imei.isNotEmpty() && ids.iccid.isNotEmpty() -> {
+                            binding.tvTraxLookupStatus.setTextColor(getColor(R.color.cgm_success))
+                            binding.tvTraxLookupStatus.text = "Scanned IMEI & ICCID! Fetching SIMs from Ventel..."
+                            fetchVentelSimDetailsAsync(onReady = null)
+                        }
+                        ids.iccid.isNotEmpty() -> {
+                            binding.tvTraxLookupStatus.setTextColor(getColor(R.color.cgm_warning))
+                            binding.tvTraxLookupStatus.text = "Scanned ICCID (IMEI missing — will try Ventel too)..."
+                            fetchVentelSimDetailsAsync(onReady = null)
+                        }
+                        ids.imei.isNotEmpty() -> {
+                            binding.tvTraxLookupStatus.setTextColor(getColor(R.color.cgm_warning))
+                            binding.tvTraxLookupStatus.text = "Scanned IMEI. Fetching SIMs from Ventel..."
+                            fetchVentelSimDetailsAsync(onReady = null)
+                        }
+                        else -> {
+                            binding.tvTraxLookupStatus.setTextColor(getColor(R.color.cgm_error))
+                            binding.tvTraxLookupStatus.text = "Could not find IMEI or ICCID. Try a closer, clearer photo."
+                        }
+                    }
+                }.onFailure { err ->
+                    binding.tvTraxLookupStatus.setTextColor(getColor(R.color.cgm_error))
+                    binding.tvTraxLookupStatus.text = "Scan failed: ${err.message ?: "Unable to read image"}"
+                }
+            }
+        }
+    }
+
+    private fun fetchVentelSimDetailsAsync(onReady: ((VentelSimLookupResult) -> Unit)?) {
+        if (traxLookupInFlight) return
+        val iccid = binding.etTraxIccid.text?.toString().orEmpty().trim().uppercase(Locale.US)
+        val imei = binding.etTraxImei.text?.toString().orEmpty().trim()
+        if (iccid.isBlank() && imei.isBlank()) {
+            binding.tvTraxLookupStatus.setTextColor(getColor(R.color.cgm_error))
+            binding.tvTraxLookupStatus.text = "Scan or enter ICCID / IMEI first."
+            return
+        }
+        val accounts = getConfiguredVentelAccounts()
+        if (accounts.none { it.phone.isNotBlank() && it.password.isNotBlank() }) {
+            binding.tvTraxLookupStatus.setTextColor(getColor(R.color.cgm_warning))
+            binding.tvTraxLookupStatus.text = "Save Ventel logins in Updates & Log -> Ventel Accounts first."
+            Toast.makeText(this, "Configure Ventel accounts in Updates & Log first.", Toast.LENGTH_LONG).show()
+            return
+        }
+
+        traxLookupInFlight = true
+        binding.btnTraxFetchVentel.isEnabled = false
+        binding.tvTraxLookupStatus.setTextColor(getColor(R.color.cgm_primary))
+        binding.tvTraxLookupStatus.text = "Fetching SIM details from Ventel (both accounts in parallel)..."
+
+        runIo {
+            val res = VentelClient.lookupAcrossAccounts(accounts, ventelTokenStore, iccid, imei)
+            runUi {
+                traxLookupInFlight = false
+                binding.btnTraxFetchVentel.isEnabled = true
+                refreshVentelAccountStatus()
+                if (res.ok) {
+                    lastVentelResult = res
+                    if (imei.isBlank() && res.imei.isNotBlank()) binding.etTraxImei.setText(res.imei)
+                    if (iccid.isBlank() && res.iccid.isNotBlank()) binding.etTraxIccid.setText(res.iccid)
+                    binding.tvTraxLookupStatus.setTextColor(
+                        getColor(if (res.isActive) R.color.cgm_success else R.color.cgm_error)
+                    )
+                    binding.tvTraxLookupStatus.text = if (res.isActive) {
+                        "Found via ${res.accountLabel} • Status: ${res.displayStatus}"
+                    } else {
+                        "WARNING (${res.accountLabel}): Status is ${res.displayStatus} (not Active)"
+                    }
+                    updateTraxSmartPreview()
+                    onReady?.invoke(res)
+                } else {
+                    lastVentelResult = null
+                    binding.tvTraxLookupStatus.setTextColor(getColor(R.color.cgm_error))
+                    binding.tvTraxLookupStatus.text = res.error
+                    updateTraxSmartPreview()
+                    if (onReady != null) {
+                        showErrorDialog("Ventel Lookup Failed", res.error)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun updateTraxSmartPreview() {
+        val imei = binding.etTraxImei.text?.toString().orEmpty().trim()
+        val iccid = binding.etTraxIccid.text?.toString().orEmpty().trim().uppercase(Locale.US)
+        val sim = lastVentelResult
+        if (imei.isEmpty() && iccid.isEmpty() && sim == null) {
+            binding.tvParsedPreview.setTextColor(getColor(R.color.cgm_muted))
+            binding.tvParsedPreview.text = "Scan Camera or Import Gallery to fetch TraxSmart IMEI, ICCID, Primary & Secondary SIMs."
+            return
+        }
+        val sb = StringBuilder()
+        sb.append("Device Id / IMEI : ${imei.ifBlank { sim?.imei.orEmpty().ifBlank { "(missing)" } }}\n")
+        sb.append("ICCID            : ${iccid.ifBlank { sim?.iccid.orEmpty().ifBlank { "(missing)" } }}\n")
+        sb.append("Model / Type     : ${TraxSmartParser.MODEL_NAME} / ${TraxSmartParser.TYPE_NAME}\n")
+        sb.append("Serial No        : (blank)\n")
+        if (sim != null && sim.ok) {
+            sb.append("Ventel Account   : ${sim.accountLabel}\n")
+            sb.append("SIM Status       : ${sim.displayStatus}\n")
+            sb.append("E SIM 1 (Primary): ${sim.primaryMsisdn} (${sim.primaryProviderName})\n")
+            sb.append("E SIM 2 (Fallb.) : ${sim.fallbackMsisdn} (${sim.fallbackProviderName})")
+        } else {
+            sb.append("Ventel SIMs      : Tap Fetch SIMs to load Primary & Secondary")
+        }
+        val mainReg = binding.etVehicleRegMain.text?.toString().orEmpty().trim()
+        if (mainReg.isNotEmpty()) {
+            val normalizedPreview = runCatching { GpsBullParser.normalizeVehicleReg(mainReg) }
+                .getOrElse { mainReg.uppercase(Locale.US) }
+            sb.append("\nVehicle Section  : $normalizedPreview (Optional fields blank)")
+        }
+        binding.tvParsedPreview.setTextColor(
+            getColor(if (sim != null && !sim.isActive) R.color.cgm_error else R.color.cgm_text)
+        )
+        binding.tvParsedPreview.text = sb.toString()
+    }
+
     private fun startDeviceToVehicleWorkflow() {
+        val mainRegRaw = binding.etVehicleRegMain.text?.toString().orEmpty().trim()
+        val normalizedMainReg = if (mainRegRaw.isNotEmpty()) {
+            runCatching {
+                val r = GpsBullParser.normalizeVehicleReg(mainRegRaw)
+                rtoMapping.resolveFromReg(r)
+                r
+            }.getOrElse {
+                showErrorDialog("Invalid Vehicle Reg", it.message ?: "Invalid Vehicle Reg No")
+                return
+            }
+        } else {
+            ""
+        }
+
+        if (isTraxSmartMode()) {
+            val imei = binding.etTraxImei.text?.toString().orEmpty().trim()
+            val iccid = binding.etTraxIccid.text?.toString().orEmpty().trim().uppercase(Locale.US)
+            val cachedSim = lastVentelResult
+            val canReuse = cachedSim != null && cachedSim.ok && (
+                (iccid.isNotBlank() && cachedSim.iccid.equals(iccid, ignoreCase = true)) ||
+                    (iccid.isBlank() && imei.isNotBlank() && cachedSim.imei == imei)
+                )
+            if (canReuse) {
+                continueTraxSmartWorkflow(cachedSim!!, imei, iccid, normalizedMainReg)
+            } else {
+                fetchVentelSimDetailsAsync { fetched ->
+                    continueTraxSmartWorkflow(fetched, imei, iccid, normalizedMainReg)
+                }
+            }
+            return
+        }
+
         val rawText = binding.etGpsBullInput.text?.toString().orEmpty()
         val parsed = runCatching { GpsBullParser.parseDevices(rawText) }
         if (parsed.isFailure) {
@@ -1134,20 +1521,48 @@ class MainActivity : AppCompatActivity() {
         }
 
         val list = parsed.getOrThrow().toMutableList()
-        val mainRegRaw = binding.etVehicleRegMain.text?.toString().orEmpty().trim()
-        if (mainRegRaw.isNotEmpty()) {
-            val normalizedReg = runCatching {
-                val r = GpsBullParser.normalizeVehicleReg(mainRegRaw)
-                rtoMapping.resolveFromReg(r)
-                r
-            }.getOrElse {
-                showErrorDialog("Invalid Vehicle Reg", it.message ?: "Invalid Vehicle Reg No")
-                return
-            }
-            if (list.size == 1 && list[0].vehicleReg.isEmpty()) {
-                list[0] = list[0].copy(vehicleReg = normalizedReg)
-            }
+        if (normalizedMainReg.isNotEmpty() && list.size == 1 && list[0].vehicleReg.isEmpty()) {
+            list[0] = list[0].copy(vehicleReg = normalizedMainReg)
         }
+        queueDevicesAndVerifyPortalSession(list)
+    }
+
+    private fun continueTraxSmartWorkflow(
+        sim: VentelSimLookupResult,
+        scannedImei: String,
+        scannedIccid: String,
+        vehicleReg: String
+    ) {
+        val device = runCatching { sim.toDeviceEntry(scannedImei, scannedIccid, vehicleReg) }.getOrElse { err ->
+            showErrorDialog("Invalid TraxSmart Details", err.message ?: "Missing IMEI, ICCID, or SIM details.")
+            return
+        }
+        if (!sim.isActive) {
+            showManagedDialog {
+                AlertDialog.Builder(this)
+                    .setTitle("SIM Not Active Warning")
+                    .setMessage(
+                        "SIM status from Ventel (${sim.accountLabel}) is:\n\n" +
+                            "Status: ${sim.displayStatus}\n" +
+                            "IMEI: ${device.imei}\n" +
+                            "ICCID: ${device.iccid}\n\n" +
+                            "Do you want to continue submitting this device?"
+                    )
+                    .setCancelable(false)
+                    .setNegativeButton("Close") { _, _ ->
+                        setLastStatus("Stopped — SIM status is ${sim.displayStatus}.")
+                    }
+                    .setPositiveButton("Continue") { _, _ ->
+                        queueDevicesAndVerifyPortalSession(mutableListOf(device))
+                    }
+                    .create()
+            }
+            return
+        }
+        queueDevicesAndVerifyPortalSession(mutableListOf(device))
+    }
+
+    private fun queueDevicesAndVerifyPortalSession(list: MutableList<DeviceEntry>) {
         pendingDevices = list
         pendingResumeKind = PendingResumeKind.NONE
         activeBatchRunning = true
@@ -1362,7 +1777,14 @@ class MainActivity : AppCompatActivity() {
             return
         }
         if (cleanReg.isNotEmpty()) {
-            val precheck = runCatching { GpsBullParser.buildVehicleEntry(cleanReg, cleanImei, rtoMapping) }
+            val precheck = runCatching {
+            GpsBullParser.buildVehicleEntry(
+                cleanReg,
+                cleanImei,
+                rtoMapping,
+                includeOptionalServiceType = !isTraxSmartMode()
+            )
+        }
             if (precheck.isFailure) {
                 activeBatchRunning = false
                 showErrorDialog(
@@ -1471,7 +1893,14 @@ class MainActivity : AppCompatActivity() {
         deviceSrNoVal: String,
         depotMap: Map<String, Pair<String, String>>
     ) {
-        val entry = runCatching { GpsBullParser.buildVehicleEntry(vehicleReg, imei, rtoMapping) }
+        val entry = runCatching {
+            GpsBullParser.buildVehicleEntry(
+                vehicleReg,
+                imei,
+                rtoMapping,
+                includeOptionalServiceType = !isTraxSmartMode()
+            )
+        }
             .getOrElse {
                 activeBatchRunning = false
                 showErrorDialog("Invalid Vehicle Input", it.message ?: "Invalid Vehicle Reg or IMEI")
@@ -1665,7 +2094,12 @@ class MainActivity : AppCompatActivity() {
                     }
 
                     val validated = runCatching {
-                        GpsBullParser.buildVehicleEntry(regRaw, imeiRaw, rtoMapping)
+                        GpsBullParser.buildVehicleEntry(
+                            regRaw,
+                            imeiRaw,
+                            rtoMapping,
+                            includeOptionalServiceType = !isTraxSmartMode()
+                        )
                     }.getOrElse { err ->
                         dialogBinding.etVehicleReg.error = err.message ?: "Enter valid Vehicle Reg No"
                         dialogBinding.etVehicleReg.requestFocus()
@@ -1733,29 +2167,41 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun copyParsedSimsToClipboard() {
-        val rawText = binding.etGpsBullInput.text?.toString().orEmpty()
-        val parsed = runCatching { GpsBullParser.parseDevices(rawText) }
-        if (parsed.isFailure) {
-            Toast.makeText(
-                this,
-                parsed.exceptionOrNull()?.message ?: "Paste valid GPSBull details first",
-                Toast.LENGTH_SHORT
-            ).show()
-            return
-        }
-        val devices = parsed.getOrThrow()
-        val text = GpsBullParser.formatSimSequence(devices)
-        if (text.isBlank()) {
-            Toast.makeText(this, "No SIM numbers found to copy", Toast.LENGTH_SHORT).show()
-            return
+        val text: String
+        val msg: String
+        if (isTraxSmartMode()) {
+            val sim = lastVentelResult
+            if (sim == null || !sim.ok) {
+                Toast.makeText(this, "Fetch Ventel SIM details first", Toast.LENGTH_SHORT).show()
+                return
+            }
+            text = "${sim.primaryMsisdn}\n${sim.fallbackMsisdn}"
+            msg = "Copied SIM 1 & SIM 2: ${sim.primaryMsisdn}, ${sim.fallbackMsisdn}"
+        } else {
+            val rawText = binding.etGpsBullInput.text?.toString().orEmpty()
+            val parsed = runCatching { GpsBullParser.parseDevices(rawText) }
+            if (parsed.isFailure) {
+                Toast.makeText(
+                    this,
+                    parsed.exceptionOrNull()?.message ?: "Paste valid GPSBull details first",
+                    Toast.LENGTH_SHORT
+                ).show()
+                return
+            }
+            val devices = parsed.getOrThrow()
+            text = GpsBullParser.formatSimSequence(devices)
+            if (text.isBlank()) {
+                Toast.makeText(this, "No SIM numbers found to copy", Toast.LENGTH_SHORT).show()
+                return
+            }
+            msg = if (devices.size == 1) {
+                "Copied SIM 1 & SIM 2: ${devices[0].esim1Number}, ${devices[0].esim2Number}"
+            } else {
+                "Copied ${devices.size * 2} SIM numbers in sequence!"
+            }
         }
         val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         clipboard?.setPrimaryClip(ClipData.newPlainText("CGM SIM Numbers", text))
-        val msg = if (devices.size == 1) {
-            "Copied SIM 1 & SIM 2: ${devices[0].esim1Number}, ${devices[0].esim2Number}"
-        } else {
-            "Copied ${devices.size * 2} SIM numbers in sequence!"
-        }
         Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
     }
 
@@ -1777,8 +2223,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun getAppVersionName(): String {
         return runCatching {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.9.2"
-        }.getOrDefault("2.9.2")
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "3.0.0"
+        }.getOrDefault("3.0.0")
     }
 
     private fun checkForUpdatesAutomatically() {
@@ -2297,6 +2743,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         isActivityClosing = true
+        runCatching { currentScanTempFile?.delete() }
+        currentScanTempFile = null
         silentNavLatch?.countDown()
         silentNavLatch = null
         handler.removeCallbacksAndMessages(null)

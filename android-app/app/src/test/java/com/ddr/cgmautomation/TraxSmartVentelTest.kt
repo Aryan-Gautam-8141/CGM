@@ -1,0 +1,196 @@
+package com.ddr.cgmautomation
+
+import com.ddr.cgmautomation.network.CgmPortalClient
+import com.ddr.cgmautomation.network.PortalSubmitResult
+import com.ddr.cgmautomation.network.VentelClient
+import com.ddr.cgmautomation.network.VentelTokenCache
+import com.ddr.cgmautomation.parser.GpsBullParser
+import com.ddr.cgmautomation.parser.RtoMapping
+import com.ddr.cgmautomation.parser.TraxSmartParser
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import java.time.LocalDate
+import java.util.Base64
+
+class TraxSmartVentelTest {
+
+    private fun loadRtoMapping(): RtoMapping {
+        val candidates = listOf(
+            File("src/main/assets/rto_districts.json"),
+            File("app/src/main/assets/rto_districts.json")
+        )
+        return RtoMapping(candidates.first { it.exists() }.readText())
+    }
+
+    @Test
+    fun extractsImeiAndIccidFromBarcodesAndOcrLabels() {
+        val qrText = """
+            TraxSmart TSINDIA140-4G
+            IMEI NO: 862567075896006
+            ICCID: 89911026066651519830F
+        """.trimIndent()
+        val parsed = TraxSmartParser.extractImeiAndIccid(listOf(qrText))
+        assertEquals("862567075896006", parsed.imei)
+        assertEquals("89911026066651519830F", parsed.iccid)
+
+        // Separate 1D barcode payloads without labels
+        val unlabeled = TraxSmartParser.extractImeiAndIccid(
+            listOf("89914909100031449990", "864000080673168")
+        )
+        assertEquals("864000080673168", unlabeled.imei)
+        assertEquals("89914909100031449990", unlabeled.iccid)
+
+        // Ignores ICCID substring as IMEI when only ICCID is present
+        val onlyIccid = TraxSmartParser.extractImeiAndIccid(listOf("89914909100031449990"))
+        assertEquals("", onlyIccid.imei)
+        assertEquals("89914909100031449990", onlyIccid.iccid)
+    }
+
+    @Test
+    fun mapsVentelSimResponseIgnoringProvisionedArray() {
+        val operationalJson = """
+            {
+              "success": true,
+              "data": {
+                "simCount": 1,
+                "sims": [
+                  {
+                    "status": "ACTIVE",
+                    "activationStatus": "OPERATIONAL",
+                    "primary": {
+                      "ICCID": "89911026066651519830",
+                      "MSISDN": "5754343400111",
+                      "MNO": "AIRTEL"
+                    },
+                    "fallback": {
+                      "ICCID": "89917310000000000002",
+                      "MSISDN": "5752172500222",
+                      "MNO": "BSNL"
+                    },
+                    "provisioned": [
+                      {
+                        "ICCID": "89919999999999999999",
+                        "MSISDN": "5755171199999",
+                        "MNO": "VI"
+                      }
+                    ],
+                    "device": { "imei": "862567075896006" }
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+
+        val opRes = VentelClient.parseSimLookupResponse(operationalJson, "Account 2 (2G)", "", "")
+        assertTrue(opRes.ok)
+        assertTrue(opRes.isActive)
+        assertEquals("5754343400111", opRes.primaryMsisdn)
+        assertEquals("Airtel", opRes.primaryProviderName)
+        assertEquals("1", opRes.primaryProviderValue)
+        // Must use fallback (BSNL / 9), NOT provisioned (VI / 2)
+        assertEquals("5752172500222", opRes.fallbackMsisdn)
+        assertEquals("BSNL", opRes.fallbackProviderName)
+        assertEquals("9", opRes.fallbackProviderValue)
+        assertEquals("862567075896006", opRes.imei)
+
+        val dev = opRes.toDeviceEntry("", "", "gj16az1673")
+        assertEquals("129", dev.modelValue)
+        assertEquals("TSINDIA140-4G", dev.modelName)
+        assertEquals("3", dev.typeValue)
+        assertEquals("", dev.serialNo)
+        assertEquals("GJ16AZ1673", dev.vehicleReg)
+
+        val encodedDev = CgmPortalClient.buildDeviceFormEncoded(dev)
+        assertTrue(encodedDev.contains("ModelId=129"))
+        assertTrue(encodedDev.contains("Type=3"))
+        assertTrue(encodedDev.contains("SerialNo=&"))
+        assertTrue(encodedDev.contains("IPAddress=862567075896006"))
+        assertTrue(encodedDev.contains("ServiceProviderId=1"))
+        assertTrue(encodedDev.contains("ServiceProviderId1=9"))
+
+        // Inactive SIM must trigger non-active warning flag
+        val inactiveJson = operationalJson
+            .replace("\"status\": \"ACTIVE\"", "\"status\": \"INACTIVE\"")
+            .replace("\"activationStatus\": \"OPERATIONAL\"", "\"activationStatus\": \"INACTIVE\"")
+        val inactiveRes = VentelClient.parseSimLookupResponse(inactiveJson, "Account 1 (4G)", "", "")
+        assertTrue(inactiveRes.ok)
+        assertFalse(inactiveRes.isActive)
+        assertEquals("INACTIVE", inactiveRes.displayStatus)
+    }
+
+    @Test
+    fun mapsOperatorsAndStatusesProperly() {
+        assertEquals("Airtel" to "1", TraxSmartParser.mapVentelOperator("AIRTEL"))
+        assertEquals("Vodafone" to "2", TraxSmartParser.mapVentelOperator("VI"))
+        assertEquals("Vodafone" to "2", TraxSmartParser.mapVentelOperator("Vodafone Idea"))
+        assertEquals("JIO" to "6", TraxSmartParser.mapVentelOperator("Reliance Jio"))
+        assertEquals("BSNL" to "9", TraxSmartParser.mapVentelOperator("BSNL"))
+        assertNull(TraxSmartParser.mapVentelOperator("UNKNOWN_OP"))
+
+        assertTrue(TraxSmartParser.isSimStatusActive("ACTIVE", "OPERATIONAL"))
+        assertTrue(TraxSmartParser.isSimStatusActive("INACTIVE", "BOOTSTRAP"))
+        assertTrue(TraxSmartParser.isSimStatusActive("ACTIVE", ""))
+        assertFalse(TraxSmartParser.isSimStatusActive("INACTIVE", "INACTIVE"))
+        assertFalse(TraxSmartParser.isSimStatusActive("SUSPENDED", "SUSPENDED"))
+        assertFalse(TraxSmartParser.isSimStatusActive("TERMINATED", "DEACTIVATED"))
+        assertFalse(TraxSmartParser.isSimStatusActive("PERMANENT_DISCONNECT", "PERMANENT_DISCONNECT"))
+    }
+
+    @Test
+    fun validatesVentelAuthHelpersAndVehicleOptionalFields() {
+        assertEquals("+917016478441", VentelClient.normalizeVentelUsername("7016478441"))
+        assertEquals("+917046124159", VentelClient.normalizeVentelUsername("+91 70461 24159"))
+        assertEquals("+917046124159", VentelClient.normalizeVentelUsername("07046124159"))
+        assertTrue(VentelClient.isAllowedVentelUrl("https://api.ventel.in/v1/sim?number=8991"))
+        assertFalse(VentelClient.isAllowedVentelUrl("http://api.ventel.in/v1/sim?number=8991"))
+        assertFalse(VentelClient.isAllowedVentelUrl("https://evil.example.com/v1/sim"))
+
+        // Deterministic AES-256-ECB hex encryption check (32-char hex block for short password)
+        val enc = VentelClient.encryptPasswordHex("secret123")
+        assertEquals(32, enc.length)
+        assertTrue(enc.matches(Regex("^[0-9a-f]{32}$")))
+
+        // JWT exp decoding & VentelTokenCache round-trip
+        val futureExp = (System.currentTimeMillis() / 1000L) + 3600L
+        val payloadB64 = Base64.getUrlEncoder().withoutPadding()
+            .encodeToString("""{"exp":$futureExp}""".toByteArray())
+        val fakeJwt = "hdr.$payloadB64.sig"
+        val parsedToken = VentelClient.parseTokenBundle(
+            """{"success":true,"data":{"access":{"token":"$fakeJwt"},"refresh":{"token":"$fakeJwt"}}}""",
+            fallbackRefresh = ""
+        )
+        assertNotNull(parsedToken)
+        assertTrue(parsedToken!!.isAccessValid())
+        assertTrue(parsedToken.isRefreshValid())
+        val restored = VentelTokenCache.fromJson(parsedToken.toJson())
+        assertEquals(fakeJwt, restored.accessToken)
+
+        // TraxSmart Vehicle Master leaves optional ServiceTypeId and BusOwnerID blank
+        val rto = loadRtoMapping()
+        val traxVehicle = GpsBullParser.buildVehicleEntry(
+            "GJ16AZ1673",
+            "862567075896006",
+            rto,
+            LocalDate.of(2026, 12, 23),
+            includeOptionalServiceType = false
+        )
+        assertEquals("", traxVehicle.serviceTypeValue)
+        assertEquals("(blank)", traxVehicle.serviceTypeName)
+        val encodedVeh = CgmPortalClient.buildVehicleFormEncoded(traxVehicle, "132151", "135")
+        assertTrue(encodedVeh.contains("BusTypeID=36"))
+        assertTrue(encodedVeh.contains("MakerId=46"))
+        assertTrue(encodedVeh.contains("Fule_type_id=8"))
+        assertTrue(encodedVeh.contains("ServiceTypeId=&"))
+        assertTrue(encodedVeh.contains("BusOwnerID=&"))
+
+        // Vehicle create code 6 ("selected device has been deleted")
+        val v6 = CgmPortalClient.parseVehicleResponse("""{"Data":["6"],"Errors":null}""")
+        assertEquals(PortalSubmitResult.Status.ERROR, v6.status)
+        assertTrue(v6.message.contains("deleted"))
+    }
+}
