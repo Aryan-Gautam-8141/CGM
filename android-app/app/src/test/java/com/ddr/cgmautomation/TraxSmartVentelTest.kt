@@ -193,4 +193,37 @@ class TraxSmartVentelTest {
         assertEquals(PortalSubmitResult.Status.ERROR, v6.status)
         assertTrue(v6.message.contains("deleted"))
     }
+
+    @Test
+    fun detectsPortalAccountMismatchForTraxSmartAndGpsBull() {
+        val traxHtml = """<script>jQuery("\\#ModelId").kendoDropDownList({"dataSource":[{"Text":"TSINDIA 140","Value":"76"},{"Text":"TSINDIA140-4G","Value":"129"}]})</script>"""
+        val traxModels = CgmPortalClient.extractModelOptionsFromHtml(traxHtml)
+        assertEquals("TSINDIA140-4G", traxModels["129"])
+        assertEquals("TSINDIA 140", traxModels["76"])
+
+        val bullHtml = """<script>jQuery("#ModelId").kendoDropDownList({"dataSource":[{"Value":"102","Text":"GPSBULL-4G"}]})</script>"""
+        val bullModels = CgmPortalClient.extractModelOptionsFromHtml(bullHtml)
+        assertEquals("GPSBULL-4G", bullModels["102"])
+
+        // TraxSmart device on GPSBull ID -> BLOCKED
+        val traxInBull = CgmPortalClient.evaluateAccountModelMatch("129", "TSINDIA140-4G", bullModels, "Proprietorship")
+        assertFalse(traxInBull.matches)
+        assertTrue(traxInBull.message.contains("GPSBull"))
+        assertTrue(traxInBull.message.contains("Proprietorship"))
+        assertTrue(traxInBull.message.contains("Nothing was submitted"))
+
+        // GPSBull device on TraxSmart ID -> BLOCKED
+        val bullInTrax = CgmPortalClient.evaluateAccountModelMatch("102", "GPSBULL-4G", traxModels, "Sparkle")
+        assertFalse(bullInTrax.matches)
+        assertTrue(bullInTrax.message.contains("TraxSmart"))
+        assertTrue(bullInTrax.message.contains("Sparkle"))
+        assertTrue(bullInTrax.message.contains("Nothing was submitted"))
+
+        // Correct pairs -> ALLOWED
+        assertTrue(CgmPortalClient.evaluateAccountModelMatch("129", "TSINDIA140-4G", traxModels, "Sparkle").matches)
+        assertTrue(CgmPortalClient.evaluateAccountModelMatch("102", "GPSBULL-4G", bullModels, "Proprietorship").matches)
+
+        // Empty models (HTML fallback) -> do not false-block
+        assertTrue(CgmPortalClient.evaluateAccountModelMatch("129", "TSINDIA140-4G", emptyMap()).matches)
+    }
 }

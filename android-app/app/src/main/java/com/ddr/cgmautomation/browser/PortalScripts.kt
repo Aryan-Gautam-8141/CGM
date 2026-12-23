@@ -50,6 +50,29 @@ object PortalScripts {
         })();
     """.trimIndent()
 
+    fun extractAccountUserJs(): String = """
+        (function() {
+            try {
+                var candidates = [
+                    '.nk-user-name', '.user-name', '.username', '.nk-readonly',
+                    'a[href*="Profile"]', 'a[href*="ChangePassword"]', '.dropdown-toggle'
+                ];
+                for (var i = 0; i < candidates.length; i++) {
+                    var el = document.querySelector(candidates[i]);
+                    if (el) {
+                        var t = (el.textContent || '').replace(/\s+/g, ' ').trim();
+                        if (t && t.length <= 40 && !/dashboard|masters|reports|logout|logoff|menu/i.test(t)) {
+                            return t;
+                        }
+                    }
+                }
+                return '';
+            } catch (e) {
+                return '';
+            }
+        })();
+    """.trimIndent()
+
     /**
      * Executes a same-origin fetch() inside the logged-in WebView so Chromium's exact cookies,
      * TLS/HTTP2 fingerprint, Sec-Fetch-* headers, and session affinity are preserved seamlessly.

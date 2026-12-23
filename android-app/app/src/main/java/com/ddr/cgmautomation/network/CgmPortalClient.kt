@@ -49,6 +49,15 @@ data class PortalSubmitResult(
     }
 }
 
+data class PortalAccountModelCheck(
+    val ok: Boolean,
+    val matches: Boolean,
+    val sessionExpired: Boolean = false,
+    val accountUser: String = "",
+    val availableModels: Map<String, String> = emptyMap(),
+    val message: String = ""
+)
+
 object CgmPortalClient {
     const val BASE_URL = "https://vtmscgm.gujarat.gov.in/"
     const val DEVICE_LIST_URL = "https://vtmscgm.gujarat.gov.in/DeviceMaster/ViewDeviceList"
@@ -576,13 +585,74 @@ object CgmPortalClient {
         }
     }
 
-    internal fun extractDepotMapFromHtml(html: String): Map<String, Pair<String, String>> {
-        val markerIdx = html.indexOf("\"#DepotId\"").takeIf { it >= 0 }
-            ?: html.indexOf("'#DepotId'").takeIf { it >= 0 }
-            ?: html.indexOf("DepotId").takeIf { it >= 0 }
-            ?: return emptyMap()
+    internal fun extractModelOptionsFromHtml(html: String): Map<String, String> {
+        val pairs = extractDropdownPairsFromHtml(html, "ModelId", windowSize = 40_000)
+        val map = LinkedHashMap<String, String>(pairs.size)
+        for ((valueId, displayText) in pairs) {
+            map[valueId] = displayText
+        }
+        return map
+    }
 
-        val sliceEnd = minOf(html.length, markerIdx + 120_000)
+    internal fun evaluateAccountModelMatch(
+        expectedModelValue: String,
+        expectedModelName: String,
+        availableModels: Map<String, String>,
+        accountUser: String = ""
+    ): PortalAccountModelCheck {
+        if (availableModels.isEmpty()) {
+            return PortalAccountModelCheck(
+                ok = true,
+                matches = true,
+                accountUser = accountUser,
+                availableModels = emptyMap()
+            )
+        }
+        val matches = availableModels.containsKey(expectedModelValue)
+        if (matches) {
+            return PortalAccountModelCheck(
+                ok = true,
+                matches = true,
+                accountUser = accountUser,
+                availableModels = availableModels
+            )
+        }
+        val foundDesc = availableModels.entries.joinToString(", ") { (id, name) -> "$name ($id)" }
+        val userPart = if (accountUser.isNotBlank()) "Logged-in ID: $accountUser\n" else ""
+        val hint = when {
+            expectedModelValue == "129" && availableModels.containsKey("102") ->
+                "You selected TraxSmart mode, but the portal is currently logged into a GPSBull ID!"
+            expectedModelValue == "102" && availableModels.containsKey("129") ->
+                "You selected GPSBull mode, but the portal is currently logged into a TraxSmart ID!"
+            else ->
+                "The logged-in CGM portal ID does not support $expectedModelName ($expectedModelValue)."
+        }
+        return PortalAccountModelCheck(
+            ok = true,
+            matches = false,
+            accountUser = accountUser,
+            availableModels = availableModels,
+            message = "$hint\n\n${userPart}Required Model: $expectedModelName ($expectedModelValue)\nAvailable in this ID: $foundDesc\n\nNothing was submitted. Switch mode or log in with the correct CGM ID in Portal Browser."
+        )
+    }
+
+    internal fun extractDepotMapFromHtml(html: String): Map<String, Pair<String, String>> {
+        val pairs = extractDropdownPairsFromHtml(html, "DepotId", windowSize = 120_000)
+        return if (pairs.isEmpty()) emptyMap() else buildLookupMap(pairs)
+    }
+
+    private fun extractDropdownPairsFromHtml(
+        html: String,
+        elementId: String,
+        windowSize: Int
+    ): List<Pair<String, String>> {
+        val markerIdx = html.indexOf("\"#$elementId\"").takeIf { it >= 0 }
+            ?: html.indexOf("'#$elementId'").takeIf { it >= 0 }
+            ?: html.indexOf("\\#$elementId").takeIf { it >= 0 }
+            ?: html.indexOf(elementId).takeIf { it >= 0 }
+            ?: return emptyList()
+
+        val sliceEnd = minOf(html.length, markerIdx + windowSize)
         val block = html.substring(markerIdx, sliceEnd)
 
         val pairs = mutableListOf<Pair<String, String>>()
@@ -609,23 +679,33 @@ object CgmPortalClient {
             }
         }
 
-        // Fallback regex if JSON was embedded inside an escaped Razor/Kendo script template
+        // Fallback regex if JSON was embedded inside an escaped Razor/Kendo script template (either key order)
         if (pairs.isEmpty()) {
             val unescaped = block
                 .replace("\\u0022", "\"")
                 .replace("\\u0027", "'")
                 .replace("\\\"", "\"")
-            val itemRegex = Regex("""\{[^{}]*?["']Text["']\s*:\s*["']([^"']+)["']\s*,\s*["']Value["']\s*:\s*["']?([^"',\}]+)["']?[^{}]*\}""")
-            itemRegex.findAll(unescaped).forEach { m ->
+            val textFirst = Regex("""\{[^{}]*?["']Text["']\s*:\s*["']([^"']+)["']\s*,\s*["']Value["']\s*:\s*["']?([^"',\}]+)["']?[^{}]*\}""")
+            textFirst.findAll(unescaped).forEach { m ->
                 val t = m.groupValues[1].trim()
                 val v = m.groupValues[2].trim()
                 if (t.isNotEmpty() && v.isNotEmpty()) {
                     pairs.add(v to t)
                 }
             }
+            if (pairs.isEmpty()) {
+                val valueFirst = Regex("""\{[^{}]*?["']Value["']\s*:\s*["']?([^"',\}]+)["']?\s*,\s*["']Text["']\s*:\s*["']([^"']+)["'][^{}]*\}""")
+                valueFirst.findAll(unescaped).forEach { m ->
+                    val v = m.groupValues[1].trim()
+                    val t = m.groupValues[2].trim()
+                    if (t.isNotEmpty() && v.isNotEmpty()) {
+                        pairs.add(v to t)
+                    }
+                }
+            }
         }
 
-        return if (pairs.isEmpty()) emptyMap() else buildLookupMap(pairs)
+        return pairs
     }
 
     private fun buildLookupMap(pairs: List<Pair<String, String>>): Map<String, Pair<String, String>> {

@@ -62,6 +62,7 @@ import com.ddr.cgmautomation.model.DeviceEntry
 import com.ddr.cgmautomation.model.VehicleEntry
 import com.ddr.cgmautomation.network.CgmPortalClient
 import com.ddr.cgmautomation.network.Ipv4TunnelProxy
+import com.ddr.cgmautomation.network.PortalAccountModelCheck
 import com.ddr.cgmautomation.network.PortalSubmitResult
 import com.ddr.cgmautomation.network.VentelAccountConfig
 import com.ddr.cgmautomation.network.VentelClient
@@ -1562,13 +1563,81 @@ class MainActivity : AppCompatActivity() {
         queueDevicesAndVerifyPortalSession(mutableListOf(device))
     }
 
+    private fun verifyPortalAccountMatchesDevice(device: DeviceEntry): PortalAccountModelCheck {
+        val wvRes = webViewSameOriginFetch("/DeviceMaster/ViewDeviceList", "GET", null, ajax = false)
+        if (wvRes.available && wvRes.status > 0) {
+            if (wvRes.sessionExpired) {
+                return PortalAccountModelCheck(
+                    ok = false,
+                    matches = false,
+                    sessionExpired = true,
+                    message = "WebView HTTP ${wvRes.status} -> ${wvRes.finalUrl.ifBlank { "login" }}"
+                )
+            }
+            if (wvRes.status in 200..299) {
+                val models = CgmPortalClient.extractModelOptionsFromHtml(wvRes.body)
+                val userHint = readAccountUserFromDomBlocking()
+                return CgmPortalClient.evaluateAccountModelMatch(
+                    expectedModelValue = device.modelValue,
+                    expectedModelName = device.modelName,
+                    availableModels = models,
+                    accountUser = userHint
+                )
+            }
+        }
+        return PortalAccountModelCheck(ok = true, matches = true)
+    }
+
+    private fun readAccountUserFromDomBlocking(): String {
+        val latch = java.util.concurrent.CountDownLatch(1)
+        var user = ""
+        handler.post {
+            val wv = activeWebView
+            if (!isUiAlive() || wv == null) {
+                latch.countDown()
+                return@post
+            }
+            runCatching {
+                wv.evaluateJavascript(PortalScripts.extractAccountUserJs()) { raw ->
+                    user = runCatching {
+                        if (!raw.isNullOrBlank() && raw != "null" && raw.startsWith("\"") && raw.endsWith("\"")) {
+                            JSONObject("{\"v\":$raw}").optString("v", "")
+                        } else {
+                            ""
+                        }
+                    }.getOrDefault("")
+                    latch.countDown()
+                }
+            }.onFailure {
+                latch.countDown()
+            }
+        }
+        latch.await(1500L, TimeUnit.MILLISECONDS)
+        return user.trim()
+    }
+
+    private fun showAccountMismatchDialog(message: String) {
+        showManagedDialog {
+            AlertDialog.Builder(this)
+                .setTitle("Wrong Portal ID / Mismatch")
+                .setMessage(message)
+                .setCancelable(false)
+                .setPositiveButton("Open Portal Browser") { _, _ ->
+                    binding.bottomNav.selectedItemId = R.id.nav_browser
+                }
+                .setNegativeButton("Close", null)
+                .create()
+        }
+    }
+
     private fun queueDevicesAndVerifyPortalSession(list: MutableList<DeviceEntry>) {
         pendingDevices = list
         pendingResumeKind = PendingResumeKind.NONE
         activeBatchRunning = true
-        setLastStatus("Checking portal session...")
+        setLastStatus("Checking portal session & ID match...")
         setActionButtonsEnabled(false)
 
+        val expectedDevice = list.first()
         runIo {
             networkRequestInFlight = true
             val sessionCheck = try {
@@ -1576,19 +1645,46 @@ class MainActivity : AppCompatActivity() {
             } finally {
                 networkRequestInFlight = false
             }
-            runUi {
-                setActionButtonsEnabled(true)
-                when {
-                    sessionCheck.sessionExpired -> {
+            if (sessionCheck.sessionExpired || !sessionCheck.ok) {
+                runUi {
+                    setActionButtonsEnabled(true)
+                    if (sessionCheck.sessionExpired) {
                         prefs.appendLog("SESSION", "Precheck", "EXPIRED", sessionCheck.error)
                         refreshAuditLogs()
                         updateSessionBadge(false)
                         promptLoginAndResume(PendingResumeKind.DEVICE_QUEUE)
-                    }
-                    !sessionCheck.ok -> {
+                    } else {
                         activeBatchRunning = false
                         setLastStatus("Portal check failed: ${sessionCheck.error}")
                         showErrorDialog("Portal Connection Error", sessionCheck.error)
+                    }
+                }
+                return@runIo
+            }
+
+            networkRequestInFlight = true
+            val modelCheck = try {
+                verifyPortalAccountMatchesDevice(expectedDevice)
+            } finally {
+                networkRequestInFlight = false
+            }
+            runUi {
+                setActionButtonsEnabled(true)
+                when {
+                    modelCheck.sessionExpired -> {
+                        prefs.appendLog("SESSION", "Model check", "EXPIRED", modelCheck.message)
+                        refreshAuditLogs()
+                        updateSessionBadge(false)
+                        promptLoginAndResume(PendingResumeKind.DEVICE_QUEUE)
+                    }
+                    !modelCheck.matches -> {
+                        pendingDevices.clear()
+                        activeBatchRunning = false
+                        val detail = modelCheck.message.replace("\n", " | ").take(450)
+                        prefs.appendLog("MISMATCH", expectedDevice.modelName, "BLOCKED", detail)
+                        refreshAuditLogs()
+                        setLastStatus("Blocked: wrong CGM portal ID logged in (nothing submitted).")
+                        showAccountMismatchDialog(modelCheck.message)
                     }
                     else -> {
                         lastKeepAliveOkMs = System.currentTimeMillis()
@@ -1631,11 +1727,21 @@ class MainActivity : AppCompatActivity() {
             } finally {
                 networkRequestInFlight = false
             }
+            val modelCheck = if (sessionCheck.ok && kind == PendingResumeKind.DEVICE_QUEUE && pendingDevices.isNotEmpty()) {
+                networkRequestInFlight = true
+                try {
+                    verifyPortalAccountMatchesDevice(pendingDevices.first())
+                } finally {
+                    networkRequestInFlight = false
+                }
+            } else {
+                PortalAccountModelCheck(ok = true, matches = true)
+            }
             runUi {
                 when {
-                    sessionCheck.sessionExpired -> {
+                    sessionCheck.sessionExpired || modelCheck.sessionExpired -> {
                         pendingResumeKind = kind
-                        prefs.appendLog("SESSION", "Resume", "EXPIRED", sessionCheck.error)
+                        prefs.appendLog("SESSION", "Resume", "EXPIRED", sessionCheck.error.ifBlank { modelCheck.message })
                         refreshAuditLogs()
                         updateSessionBadge(false)
                     }
@@ -1643,6 +1749,16 @@ class MainActivity : AppCompatActivity() {
                         activeBatchRunning = false
                         setLastStatus("Portal check failed: ${sessionCheck.error}")
                         showErrorDialog("Portal Connection Error", sessionCheck.error)
+                    }
+                    !modelCheck.matches -> {
+                        val expectedName = pendingDevices.firstOrNull()?.modelName.orEmpty().ifBlank { "Device" }
+                        pendingDevices.clear()
+                        activeBatchRunning = false
+                        prefs.appendLog("MISMATCH", expectedName, "BLOCKED", modelCheck.message.replace("\n", " | ").take(450))
+                        refreshAuditLogs()
+                        setLastStatus("Blocked: wrong CGM portal ID logged in (nothing submitted).")
+                        binding.bottomNav.selectedItemId = R.id.nav_automation
+                        showAccountMismatchDialog(modelCheck.message)
                     }
                     else -> {
                         lastKeepAliveOkMs = System.currentTimeMillis()
@@ -2223,8 +2339,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun getAppVersionName(): String {
         return runCatching {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "3.0.0"
-        }.getOrDefault("3.0.0")
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "3.0.1"
+        }.getOrDefault("3.0.1")
     }
 
     private fun checkForUpdatesAutomatically() {
