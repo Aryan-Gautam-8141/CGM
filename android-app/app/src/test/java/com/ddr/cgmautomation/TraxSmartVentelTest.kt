@@ -225,5 +225,80 @@ class TraxSmartVentelTest {
 
         // Empty models (HTML fallback) -> do not false-block
         assertTrue(CgmPortalClient.evaluateAccountModelMatch("129", "TSINDIA140-4G", emptyMap()).matches)
+
+        // Cached account models clear cleanly on logout/session reset
+        val cached = CgmPortalClient.cacheAccountModelsFromJsonArray(
+            """[{"Text":"TSINDIA140-4G","Value":"129"}]""",
+            accountUser = "Sparkle"
+        )
+        assertEquals("TSINDIA140-4G", cached["129"])
+        assertEquals("Sparkle", CgmPortalClient.getCachedAccountModelsOrNull()?.second)
+        CgmPortalClient.clearSessionCaches()
+        assertNull(CgmPortalClient.getCachedAccountModelsOrNull())
+    }
+
+    @Test
+    fun handlesSingleLineLabelsTrailingFAndMultiRowVentelResults() {
+        val oneLine1 = TraxSmartParser.extractImeiAndIccid(
+            listOf("ICCID: 89911026066651519830F IMEI: 862567075896006")
+        )
+        assertEquals("89911026066651519830F", oneLine1.iccid)
+        assertEquals("862567075896006", oneLine1.imei)
+
+        val oneLine2 = TraxSmartParser.extractImeiAndIccid(
+            listOf("IMEI: 862567075896006 ICCID: 89911026066651519830F")
+        )
+        assertEquals("89911026066651519830F", oneLine2.iccid)
+        assertEquals("862567075896006", oneLine2.imei)
+
+        val queries = VentelClient.buildLookupQueries("89911026066651519830F", "862567075896006")
+        assertEquals(
+            listOf("89911026066651519830F", "89911026066651519830", "862567075896006"),
+            queries
+        )
+
+        val multiJson = """
+            {
+              "success": true,
+              "data": {
+                "simCount": 2,
+                "sims": [
+                  {
+                    "status": "INACTIVE",
+                    "activationStatus": "INACTIVE",
+                    "primary": {"ICCID": "89910000000000000001", "MSISDN": "5750000000001", "MNO": "AIRTEL"},
+                    "fallback": {"ICCID": "89910000000000000002", "MSISDN": "5750000000002", "MNO": "BSNL"}
+                  },
+                  {
+                    "status": "ACTIVE",
+                    "activationStatus": "OPERATIONAL",
+                    "primary": {"ICCID": "89911026066651519830", "MSISDN": "5754343400999", "MNO": "AIRTEL"},
+                    "fallback": {"ICCID": "89917310000000000888", "MSISDN": "5752172500888", "MNO": "VI"}
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+        val exactMatch = VentelClient.parseSimLookupResponse(
+            multiJson,
+            "Account 2 (2G)",
+            "89911026066651519830F",
+            "",
+            searchQuery = "89911026066651519830F"
+        )
+        assertTrue(exactMatch.ok)
+        assertTrue(exactMatch.isActive)
+        assertEquals("5754343400999", exactMatch.primaryMsisdn)
+        assertEquals("Vodafone", exactMatch.fallbackProviderName)
+
+        val ambiguous = VentelClient.parseSimLookupResponse(
+            multiJson,
+            "Account 2 (2G)",
+            "89919999999999999999",
+            "",
+            searchQuery = "89919999999999999999"
+        )
+        assertFalse(ambiguous.ok)
+        assertTrue(ambiguous.error.contains("Multiple SIMs"))
     }
 }

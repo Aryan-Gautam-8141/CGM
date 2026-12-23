@@ -230,12 +230,26 @@ class MainActivity : AppCompatActivity() {
 
     private val fetchSeq = AtomicInteger(1)
 
+    private val silentNavLock = Any()
     @Volatile
     private var silentNavLatch: java.util.concurrent.CountDownLatch? = null
+    @Volatile
+    private var silentNavExpectedFragment: String = ""
     @Volatile
     private var silentNavResultUrl: String = ""
     @Volatile
     private var silentNavError: String = ""
+
+    private fun completeSilentNav(resultUrl: String = "", errorMsg: String = "") {
+        val latch = synchronized(silentNavLock) {
+            val l = silentNavLatch ?: return
+            silentNavResultUrl = resultUrl
+            silentNavError = errorMsg
+            silentNavLatch = null
+            l
+        }
+        latch.countDown()
+    }
 
     private enum class PageEnsureStatus {
         READY,
@@ -268,32 +282,37 @@ class MainActivity : AppCompatActivity() {
         if (alreadyAtPage) return PageEnsureResult(PageEnsureStatus.READY)
 
         val navLatch = java.util.concurrent.CountDownLatch(1)
-        silentNavResultUrl = ""
-        silentNavError = ""
-        silentNavLatch = navLatch
+        synchronized(silentNavLock) {
+            silentNavExpectedFragment = requiredPathFragment.lowercase(Locale.US)
+            silentNavResultUrl = ""
+            silentNavError = ""
+            silentNavLatch = navLatch
+        }
         handler.post {
             val wv = activeWebView
             if (!isUiAlive() || wv == null) {
-                silentNavError = "Portal browser closed."
-                silentNavLatch = null
-                navLatch.countDown()
+                completeSilentNav(errorMsg = "Portal browser closed.")
                 return@post
             }
             runCatching { wv.loadUrl(targetUrl) }.onFailure { err ->
-                silentNavError = err.message ?: "Failed to load $requiredPathFragment"
-                silentNavLatch = null
-                navLatch.countDown()
+                completeSilentNav(errorMsg = err.message ?: "Failed to load $requiredPathFragment")
             }
         }
         val finished = navLatch.await(timeoutMs, TimeUnit.MILLISECONDS)
-        silentNavLatch = null
+        val (landedRaw, navErr) = synchronized(silentNavLock) {
+            if (silentNavLatch === navLatch) {
+                silentNavLatch = null
+                silentNavExpectedFragment = ""
+            }
+            silentNavResultUrl to silentNavError
+        }
         if (!finished) {
             return PageEnsureResult(PageEnsureStatus.ERROR, "Timed out opening $requiredPathFragment")
         }
-        if (silentNavError.isNotEmpty()) {
-            return PageEnsureResult(PageEnsureStatus.ERROR, silentNavError)
+        if (navErr.isNotEmpty()) {
+            return PageEnsureResult(PageEnsureStatus.ERROR, navErr)
         }
-        val landed = silentNavResultUrl.lowercase(Locale.US)
+        val landed = landedRaw.lowercase(Locale.US)
         return when {
             landed.contains(requiredPathFragment.lowercase(Locale.US)) -> PageEnsureResult(PageEnsureStatus.READY)
             CgmPortalClient.isLoginRedirectUrl(landed) -> PageEnsureResult(
@@ -411,13 +430,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun fetchUnassignedDevicesUnified(
-        afterDeviceSubmit: Boolean = false,
         ensureVehiclePage: Boolean = false
     ): com.ddr.cgmautomation.network.UnassignedDevicesResult {
         if (ensureVehiclePage) {
-            if (afterDeviceSubmit) {
-                runCatching { Thread.sleep(300L) }
-            }
             val nav = ensureWebViewAtPortalPage(
                 PortalScripts.VEHICLE_MASTER_URL,
                 "/vehiclemaster/viewvehiclemasterlist"
@@ -693,11 +708,7 @@ class MainActivity : AppCompatActivity() {
                 val lowerUrl = url?.lowercase().orEmpty()
                 if (!lowerUrl.startsWith("http")) return
                 if (lastMainFrameError.isNotEmpty()) {
-                    silentNavLatch?.let { latch ->
-                        silentNavError = lastMainFrameError
-                        silentNavLatch = null
-                        latch.countDown()
-                    }
+                    completeSilentNav(errorMsg = lastMainFrameError)
                     return
                 }
                 runCatching { CookieManager.getInstance().flush() }
@@ -720,7 +731,6 @@ class MainActivity : AppCompatActivity() {
                         CgmPortalClient.clearSessionCaches()
                     }
                     updateSessionBadge(loggedIn)
-                    val activeSilentNav = silentNavLatch
                     if (loggedIn && lowerUrl.contains("/vehiclemaster/")) {
                         view.evaluateJavascript(PortalScripts.extractDepotPairsFromDomJs()) { depotRaw ->
                             if (!isUiAlive() || depotRaw.isNullOrBlank() || depotRaw == "null") return@evaluateJavascript
@@ -736,10 +746,29 @@ class MainActivity : AppCompatActivity() {
                             }
                         }
                     }
-                    if (activeSilentNav != null) {
-                        silentNavResultUrl = url.orEmpty()
-                        silentNavLatch = null
-                        activeSilentNav.countDown()
+                    if (loggedIn && lowerUrl.contains("/devicemaster/")) {
+                        view.evaluateJavascript(PortalScripts.extractDeviceModelsFromDomJs()) { modelRaw ->
+                            if (!isUiAlive() || modelRaw.isNullOrBlank() || modelRaw == "null") return@evaluateJavascript
+                            val arrJson = runCatching {
+                                if (modelRaw.startsWith("\"") && modelRaw.endsWith("\"")) {
+                                    JSONObject("{\"v\":$modelRaw}").optString("v", "")
+                                } else {
+                                    modelRaw
+                                }
+                            }.getOrDefault("")
+                            if (arrJson.startsWith("[")) {
+                                CgmPortalClient.cacheAccountModelsFromJsonArray(arrJson)
+                            }
+                        }
+                    }
+                    val expectedFrag = synchronized(silentNavLock) {
+                        if (silentNavLatch != null) silentNavExpectedFragment else null
+                    }
+                    if (expectedFrag != null) {
+                        val isMatch = lowerUrl.contains(expectedFrag) || CgmPortalClient.isLoginRedirectUrl(lowerUrl) || hasLogin
+                        if (isMatch) {
+                            completeSilentNav(resultUrl = url.orEmpty())
+                        }
                         return@evaluateJavascript
                     }
                     if (loggedIn) {
@@ -841,6 +870,8 @@ class MainActivity : AppCompatActivity() {
                         isFocusable = true
                         isFocusableInTouchMode = true
                     }
+                    CgmPortalClient.clearSessionCaches()
+                    completeSilentNav(errorMsg = "Browser renderer restarted.")
                     binding.webViewContainer.addView(fresh)
                     prefs.appendLog("BROWSER", "WebView", "RECOVERED", "Renderer restarted (didCrash=${detail?.didCrash()})")
                     updateBrowserStatus("Browser renderer recovered — reloading portal...")
@@ -985,8 +1016,12 @@ class MainActivity : AppCompatActivity() {
                 val curIccid = binding.etTraxIccid.text?.toString().orEmpty().trim().uppercase(Locale.US)
                 val curImei = binding.etTraxImei.text?.toString().orEmpty().trim()
                 val prev = lastVentelResult
-                if (prev != null && prev.iccid.isNotEmpty() && curIccid != prev.iccid && curImei != prev.imei) {
-                    lastVentelResult = null
+                if (prev != null) {
+                    val iccidChanged = curIccid.isNotEmpty() && !curIccid.equals(prev.iccid, ignoreCase = true)
+                    val imeiChangedWithoutIccid = curIccid.isEmpty() && curImei.isNotEmpty() && curImei != prev.imei
+                    if (iccidChanged || imeiChangedWithoutIccid) {
+                        lastVentelResult = null
+                    }
                 }
                 if (isTraxSmartMode()) {
                     updateTraxSmartPreview()
@@ -1411,6 +1446,7 @@ class MainActivity : AppCompatActivity() {
 
         traxLookupInFlight = true
         binding.btnTraxFetchVentel.isEnabled = false
+        setActionButtonsEnabled(false)
         binding.tvTraxLookupStatus.setTextColor(getColor(R.color.cgm_primary))
         binding.tvTraxLookupStatus.text = "Fetching SIM details from Ventel (both accounts in parallel)..."
 
@@ -1419,6 +1455,9 @@ class MainActivity : AppCompatActivity() {
             runUi {
                 traxLookupInFlight = false
                 binding.btnTraxFetchVentel.isEnabled = true
+                if (!activeBatchRunning) {
+                    setActionButtonsEnabled(true)
+                }
                 refreshVentelAccountStatus()
                 if (res.ok) {
                     lastVentelResult = res
@@ -1563,7 +1602,20 @@ class MainActivity : AppCompatActivity() {
         queueDevicesAndVerifyPortalSession(mutableListOf(device))
     }
 
-    private fun verifyPortalAccountMatchesDevice(device: DeviceEntry): PortalAccountModelCheck {
+    private fun verifyPortalAccountMatchesDevice(
+        device: DeviceEntry,
+        useCache: Boolean = true
+    ): PortalAccountModelCheck {
+        if (useCache) {
+            CgmPortalClient.getCachedAccountModelsOrNull()?.let { (models, userHint) ->
+                return CgmPortalClient.evaluateAccountModelMatch(
+                    expectedModelValue = device.modelValue,
+                    expectedModelName = device.modelName,
+                    availableModels = models,
+                    accountUser = userHint
+                )
+            }
+        }
         val wvRes = webViewSameOriginFetch("/DeviceMaster/ViewDeviceList", "GET", null, ajax = false)
         if (wvRes.available && wvRes.status > 0) {
             if (wvRes.sessionExpired) {
@@ -1577,6 +1629,7 @@ class MainActivity : AppCompatActivity() {
             if (wvRes.status in 200..299) {
                 val models = CgmPortalClient.extractModelOptionsFromHtml(wvRes.body)
                 val userHint = readAccountUserFromDomBlocking()
+                CgmPortalClient.cacheAccountModels(models, userHint)
                 return CgmPortalClient.evaluateAccountModelMatch(
                     expectedModelValue = device.modelValue,
                     expectedModelName = device.modelName,
@@ -1664,7 +1717,7 @@ class MainActivity : AppCompatActivity() {
 
             networkRequestInFlight = true
             val modelCheck = try {
-                verifyPortalAccountMatchesDevice(expectedDevice)
+                verifyPortalAccountMatchesDevice(expectedDevice, useCache = true)
             } finally {
                 networkRequestInFlight = false
             }
@@ -1730,7 +1783,7 @@ class MainActivity : AppCompatActivity() {
             val modelCheck = if (sessionCheck.ok && kind == PendingResumeKind.DEVICE_QUEUE && pendingDevices.isNotEmpty()) {
                 networkRequestInFlight = true
                 try {
-                    verifyPortalAccountMatchesDevice(pendingDevices.first())
+                    verifyPortalAccountMatchesDevice(pendingDevices.first(), useCache = false)
                 } finally {
                     networkRequestInFlight = false
                 }
@@ -1793,6 +1846,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showDeviceReviewDialog(dev: DeviceEntry) {
+        val networkLabel = if (isTraxSmartMode()) "SIM Network      " else "Billing Network  "
         val msg = """
             Device Id / IMEI : ${dev.imei}
             ICCID            : ${dev.iccid}
@@ -1800,7 +1854,7 @@ class MainActivity : AppCompatActivity() {
             Type             : ${dev.typeName}
             Serial No        : (blank)
             IMEI No.         : ${dev.imei}
-            Billing Network  : ${dev.billingNetwork}
+            $networkLabel: ${dev.billingNetwork}
             E SIM 1          : ${dev.esim1Number} (${dev.esim1ProviderName})
             E SIM 2          : ${dev.esim2Number} (${dev.esim2ProviderName})
             ${if (dev.vehicleReg.isNotEmpty()) "Vehicle Reg      : ${dev.vehicleReg}" else ""}
@@ -1917,10 +1971,23 @@ class MainActivity : AppCompatActivity() {
 
         runIo {
             networkRequestInFlight = true
-            val devListRes = try {
-                fetchUnassignedDevicesUnified(afterDeviceSubmit = afterDeviceSubmit, ensureVehiclePage = true)
+            var devListRes = try {
+                fetchUnassignedDevicesUnified(ensureVehiclePage = true)
             } finally {
                 networkRequestInFlight = false
+            }
+            if (afterDeviceSubmit && devListRes.ok && devListRes.imeiToDeviceSrNo[cleanImei].isNullOrEmpty()) {
+                // Retry once after 500ms only if a freshly submitted device hasn't appeared yet.
+                runCatching { Thread.sleep(500L) }
+                networkRequestInFlight = true
+                val retryRes = try {
+                    fetchUnassignedDevicesUnified(ensureVehiclePage = false)
+                } finally {
+                    networkRequestInFlight = false
+                }
+                if (retryRes.ok) {
+                    devListRes = retryRes
+                }
             }
             if (devListRes.sessionExpired) {
                 runUi {
@@ -2335,12 +2402,14 @@ class MainActivity : AppCompatActivity() {
     private fun setActionButtonsEnabled(enabled: Boolean) {
         binding.btnStartWorkflow.isEnabled = enabled
         binding.btnVehicleOnly.isEnabled = enabled
+        binding.btnModeGpsBull.isEnabled = enabled
+        binding.btnModeTraxSmart.isEnabled = enabled
     }
 
     private fun getAppVersionName(): String {
         return runCatching {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "3.0.1"
-        }.getOrDefault("3.0.1")
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "3.1.0"
+        }.getOrDefault("3.1.0")
     }
 
     private fun checkForUpdatesAutomatically() {
@@ -2861,8 +2930,7 @@ class MainActivity : AppCompatActivity() {
         isActivityClosing = true
         runCatching { currentScanTempFile?.delete() }
         currentScanTempFile = null
-        silentNavLatch?.countDown()
-        silentNavLatch = null
+        completeSilentNav(errorMsg = "Activity closing.")
         handler.removeCallbacksAndMessages(null)
         dismissActiveDialogSafely()
         activeWebView?.let { wv ->

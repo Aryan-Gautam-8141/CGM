@@ -79,8 +79,15 @@ object TraxSmartParser {
 
     private val ACTIVE_STATUSES = setOf("ACTIVE", "OPERATIONAL", "BOOTSTRAP")
     private val INVISIBLE_CHARS = Regex("[\\u200B-\\u200F\\u202A-\\u202E\\uFEFF]")
-    private val LABELED_IMEI = Regex("IMEI(?:\\s*NO\\.?)?\\s*[:=\\-]?\\s*([0-9OoIl| \\-]{12,24})", RegexOption.IGNORE_CASE)
-    private val LABELED_ICCID = Regex("ICCID(?:\\s*NO\\.?)?\\s*[:=\\-]?\\s*([A-Z0-9 \\-]{18,28})", RegexOption.IGNORE_CASE)
+    // Match labeled IMEI / ICCID strictly without greedily crossing into the next label on the same line.
+    private val LABELED_IMEI = Regex(
+        "IMEI(?:\\s*NO\\.?)?\\s*[:=\\-]?\\s*([0-9OoIl|](?:[0-9OoIl|\\- ]{10,21}[0-9OoIl|]))(?![A-Za-z0-9])",
+        RegexOption.IGNORE_CASE
+    )
+    private val LABELED_ICCID = Regex(
+        "ICCID(?:\\s*NO\\.?)?\\s*[:=\\-]?\\s*([A-Z0-9](?:[A-Z0-9\\- ]{16,25}[A-Z0-9]))(?![A-Za-z0-9])",
+        RegexOption.IGNORE_CASE
+    )
     private val ICCID_89_TOKEN = Regex("\\b(89[0-9]{16,20}[A-Z0-9]?)\\b", RegexOption.IGNORE_CASE)
     private val IMEI_15_TOKEN = Regex("\\b([1-9][0-9]{14})\\b")
 
@@ -143,7 +150,10 @@ object TraxSmartParser {
 
         // 1. Labeled ICCID match (highest confidence)
         for (m in LABELED_ICCID.findAll(joined)) {
-            val candidate = m.groupValues[1].replace(Regex("[^A-Za-z0-9]"), "").uppercase(Locale.US)
+            val rawGroup = m.groupValues[1]
+            // Stop at any non-hex-padding alpha keyword inside the capture (e.g., "8991...F IMEI")
+            val trimmed = rawGroup.split(Regex("\\s+(?=[A-Za-z]{2,})")).firstOrNull().orEmpty()
+            val candidate = trimmed.replace(Regex("[^A-Za-z0-9]"), "").uppercase(Locale.US)
             if (candidate.length in 18..22 && candidate.startsWith("89")) {
                 bestIccid = candidate
                 break
@@ -173,7 +183,8 @@ object TraxSmartParser {
         // 3. Labeled IMEI match (highest confidence)
         val labeledImeis = mutableListOf<String>()
         for (m in LABELED_IMEI.findAll(joined)) {
-            val digits = fixOcrDigits(m.groupValues[1])
+            val cleanGroup = m.groupValues[1].split(Regex("\\s+(?=[A-Za-z]{2,})")).firstOrNull().orEmpty()
+            val digits = fixOcrDigits(cleanGroup)
             if (digits.length in 7..22 && !digits.startsWith("0") && digits != bestIccid) {
                 labeledImeis.add(digits.take(15).takeIf { digits.length == 15 } ?: digits)
             }

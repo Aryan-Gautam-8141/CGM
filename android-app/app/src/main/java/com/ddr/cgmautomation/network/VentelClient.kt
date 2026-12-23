@@ -99,6 +99,9 @@ object VentelClient {
         }
     }
 
+    // AES/ECB/PKCS5Padding is strictly mandated by Ventel's server login endpoint (not local storage;
+    // local credentials & tokens are stored with Android Keystore AES/GCM/NoPadding in AppPrefs).
+    @android.annotation.SuppressLint("GetInstance")
     internal fun encryptPasswordHex(plainPassword: String): String {
         val keyBytes = hexToBytes(VENTEL_PUBLIC_AES_KEY_HEX)
         val cipher = Cipher.getInstance("AES/ECB/PKCS5Padding")
@@ -118,11 +121,30 @@ object VentelClient {
         }.getOrDefault(now + fallbackOffsetMs)
     }
 
+    internal fun buildLookupQueries(iccid: String, imei: String): List<String> {
+        val cleanIccid = iccid.trim().uppercase(Locale.US)
+        val cleanImei = imei.trim()
+        val list = mutableListOf<String>()
+        if (cleanIccid.isNotBlank()) {
+            list.add(cleanIccid)
+            // Labels/barcodes sometimes include trailing hex padding 'F' while Ventel stores 20-char ICCID.
+            val stripped = cleanIccid.trimEnd('F')
+            if (stripped.length in 18..21 && stripped != cleanIccid) {
+                list.add(stripped)
+            }
+        }
+        if (cleanImei.isNotBlank()) {
+            list.add(cleanImei)
+        }
+        return list.distinct()
+    }
+
     internal fun parseSimLookupResponse(
         jsonBody: String,
         accountLabel: String,
         fallbackQueryIccid: String,
-        fallbackQueryImei: String
+        fallbackQueryImei: String,
+        searchQuery: String = ""
     ): VentelSimLookupResult {
         val root = runCatching { JSONObject(jsonBody) }.getOrNull()
             ?: return VentelSimLookupResult(ok = false, accountLabel = accountLabel, error = "Invalid Ventel response.")
@@ -140,8 +162,35 @@ object VentelClient {
             return VentelSimLookupResult(ok = false, accountLabel = accountLabel, error = "SIM not found.")
         }
         // Strictly map sim.primary -> E SIM 1 and sim.fallback -> E SIM 2 (ignore provisioned[]).
-        val sim = sims.optJSONObject(0)
-            ?: return VentelSimLookupResult(ok = false, accountLabel = accountLabel, error = "Empty SIM object.")
+        // If multiple rows return for a query, prefer an exact ICCID / IMEI match.
+        val needle = searchQuery.ifBlank { fallbackQueryIccid.ifBlank { fallbackQueryImei } }.trim().uppercase(Locale.US)
+        val needleBare = needle.trimEnd('F')
+        var sim: JSONObject? = null
+        if (sims.length() > 1 && needle.isNotBlank()) {
+            for (i in 0 until sims.length()) {
+                val cand = sims.optJSONObject(i) ?: continue
+                val pIccid = cand.optJSONObject("primary")?.optString("ICCID", "").orEmpty().trim().uppercase(Locale.US)
+                val fIccid = cand.optJSONObject("fallback")?.optString("ICCID", "").orEmpty().trim().uppercase(Locale.US)
+                val dImei = cand.optJSONObject("device")?.optString("imei", "").orEmpty().trim().uppercase(Locale.US)
+                if (pIccid == needle || pIccid == needleBare || fIccid == needle || fIccid == needleBare || dImei == needle) {
+                    sim = cand
+                    break
+                }
+            }
+        }
+        if (sim == null) {
+            if (sims.length() > 1 && needle.isNotBlank()) {
+                return VentelSimLookupResult(
+                    ok = false,
+                    accountLabel = accountLabel,
+                    error = "Multiple SIMs returned (${sims.length()}) without exact match."
+                )
+            }
+            sim = sims.optJSONObject(0)
+        }
+        if (sim == null) {
+            return VentelSimLookupResult(ok = false, accountLabel = accountLabel, error = "Empty SIM object.")
+        }
         val primary = sim.optJSONObject("primary")
             ?: return VentelSimLookupResult(ok = false, accountLabel = accountLabel, error = "Missing primary SIM details.")
         val fallback = sim.optJSONObject("fallback")
@@ -210,9 +259,7 @@ object VentelClient {
                 error = "Ventel M2M accounts not configured. Open Updates & Log -> Ventel Accounts and save both logins once."
             )
         }
-        val queries = listOf(iccid.trim().uppercase(Locale.US), imei.trim())
-            .filter { it.isNotBlank() }
-            .distinct()
+        val queries = buildLookupQueries(iccid, imei)
         if (queries.isEmpty()) {
             return VentelSimLookupResult(ok = false, error = "Enter or scan an ICCID (or IMEI) first.")
         }
@@ -238,6 +285,8 @@ object VentelClient {
                         // If auth failed outright, don't retry second query against the same bad credentials.
                         if (lastErr.contains("login failed", ignoreCase = true) ||
                             lastErr.contains("401") ||
+                            lastErr.contains("invalid credential", ignoreCase = true) ||
+                            lastErr.contains("incorrect password", ignoreCase = true) ||
                             lastErr.contains("Invalid 10-digit", ignoreCase = true)
                         ) {
                             break
@@ -270,6 +319,8 @@ object VentelClient {
         return VentelSimLookupResult(ok = false, error = msg)
     }
 
+    private data class AuthResult(val token: String? = null, val error: String = "")
+
     private fun lookupSingleAccount(
         account: VentelAccountConfig,
         tokenStore: VentelTokenStore,
@@ -277,34 +328,44 @@ object VentelClient {
         originalIccid: String,
         originalImei: String
     ): VentelSimLookupResult {
-        var token = ensureAccessToken(account, tokenStore, forceRefresh = false)
-            ?: return VentelSimLookupResult(ok = false, accountLabel = account.label, error = "Ventel login failed (check phone/password).")
+        var auth = ensureAccessToken(account, tokenStore, forceRefresh = false)
+        var token = auth.token
+            ?: return VentelSimLookupResult(
+                ok = false,
+                accountLabel = account.label,
+                error = auth.error.ifBlank { "Ventel login failed (check phone/password)." }
+            )
 
         val url = SIM_LOOKUP_URL + URLEncoder.encode(query, "UTF-8")
         var res = ventelHttp(url, "GET", body = null, bearerToken = token)
         if (res.code == 401) {
-            token = ensureAccessToken(account, tokenStore, forceRefresh = true)
-                ?: return VentelSimLookupResult(ok = false, accountLabel = account.label, error = "Ventel session refresh/login failed.")
+            auth = ensureAccessToken(account, tokenStore, forceRefresh = true)
+            token = auth.token
+                ?: return VentelSimLookupResult(
+                    ok = false,
+                    accountLabel = account.label,
+                    error = auth.error.ifBlank { "Ventel session refresh/login failed." }
+                )
             res = ventelHttp(url, "GET", body = null, bearerToken = token)
         }
         if (res.code !in 200..299) {
             return VentelSimLookupResult(ok = false, accountLabel = account.label, error = "HTTP ${res.code}")
         }
-        return parseSimLookupResponse(res.body, account.label, originalIccid, originalImei)
+        return parseSimLookupResponse(res.body, account.label, originalIccid, originalImei, searchQuery = query)
     }
 
     private fun ensureAccessToken(
         account: VentelAccountConfig,
         tokenStore: VentelTokenStore,
         forceRefresh: Boolean
-    ): String? {
+    ): AuthResult {
         val cached = tokenStore.loadTokens(account.slot)
         if (!forceRefresh && cached.isAccessValid()) {
-            return cached.accessToken
+            return AuthResult(token = cached.accessToken)
         }
         if (cached.isRefreshValid()) {
             val refreshed = refreshAccessToken(account.slot, cached.refreshToken, tokenStore)
-            if (refreshed != null) return refreshed
+            if (refreshed.token != null) return refreshed
         }
         return loginAndCache(account, tokenStore)
     }
@@ -313,16 +374,21 @@ object VentelClient {
         slot: Int,
         refreshToken: String,
         tokenStore: VentelTokenStore
-    ): String? = runCatching {
+    ): AuthResult = runCatching {
         val payload = JSONObject().put("refreshToken", refreshToken).toString()
         val res = ventelHttp(REFRESH_URL, "POST", payload, bearerToken = null)
-        if (res.code !in 200..299) return@runCatching null
-        val cache = parseTokenBundle(res.body, fallbackRefresh = refreshToken) ?: return@runCatching null
+        if (res.code !in 200..299) {
+            return@runCatching AuthResult(error = "Refresh HTTP ${res.code}")
+        }
+        val cache = parseTokenBundle(res.body, fallbackRefresh = refreshToken)
+            ?: return@runCatching AuthResult(error = "Refresh response missing token")
         tokenStore.saveTokens(slot, cache)
-        cache.accessToken
-    }.getOrNull()
+        AuthResult(token = cache.accessToken)
+    }.getOrElse { err ->
+        AuthResult(error = err.message ?: "Refresh error")
+    }
 
-    private fun loginAndCache(account: VentelAccountConfig, tokenStore: VentelTokenStore): String? = runCatching {
+    private fun loginAndCache(account: VentelAccountConfig, tokenStore: VentelTokenStore): AuthResult = runCatching {
         val username = normalizeVentelUsername(account.phone)
         val encryptedPassword = encryptPasswordHex(account.password)
         val payload = JSONObject()
@@ -330,11 +396,18 @@ object VentelClient {
             .put("password", encryptedPassword)
             .toString()
         val res = ventelHttp(LOGIN_URL, "POST", payload, bearerToken = null)
-        if (res.code !in 200..299) return@runCatching null
-        val cache = parseTokenBundle(res.body, fallbackRefresh = "") ?: return@runCatching null
+        if (res.code !in 200..299) {
+            val serverMsg = runCatching { JSONObject(res.body).optString("message", "") }.getOrDefault("").trim()
+            val detail = if (serverMsg.isNotEmpty()) "Login failed (HTTP ${res.code}: ${serverMsg.take(80)})" else "Login failed (HTTP ${res.code})"
+            return@runCatching AuthResult(error = detail)
+        }
+        val cache = parseTokenBundle(res.body, fallbackRefresh = "")
+            ?: return@runCatching AuthResult(error = "Login response missing token")
         tokenStore.saveTokens(account.slot, cache)
-        cache.accessToken
-    }.getOrNull()
+        AuthResult(token = cache.accessToken)
+    }.getOrElse { err ->
+        AuthResult(error = err.message ?: "Login network error")
+    }
 
     internal fun parseTokenBundle(jsonBody: String, fallbackRefresh: String): VentelTokenCache? {
         val root = runCatching { JSONObject(jsonBody) }.getOrNull() ?: return null
@@ -366,8 +439,8 @@ object VentelClient {
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             requestMethod = method
             instanceFollowRedirects = false
-            connectTimeout = 8_000
-            readTimeout = 10_000
+            connectTimeout = 6_000
+            readTimeout = 8_000
             setRequestProperty("Accept", "application/json")
             setRequestProperty("User-Agent", "CGM-Automation-Android")
             if (!bearerToken.isNullOrBlank()) {

@@ -50,6 +50,30 @@ object PortalScripts {
         })();
     """.trimIndent()
 
+    fun extractDeviceModelsFromDomJs(): String = """
+        (function() {
+            try {
+                var $ = window.jQuery;
+                if (!$) return null;
+                var dd = $('#ModelId').data('kendoDropDownList');
+                if (!dd || !dd.dataSource) return null;
+                var data = dd.dataSource.data();
+                if (!data || !data.length) return null;
+                var tf = (dd.options && dd.options.dataTextField) || 'Text';
+                var vf = (dd.options && dd.options.dataValueField) || 'Value';
+                var out = [];
+                for (var i = 0; i < data.length; i++) {
+                    var t = String((data[i][tf] !== undefined && data[i][tf] !== null) ? data[i][tf] : '').trim();
+                    var v = String((data[i][vf] !== undefined && data[i][vf] !== null) ? data[i][vf] : '').trim();
+                    if (t && v) out.push({ Text: t, Value: v });
+                }
+                return out.length ? JSON.stringify(out) : null;
+            } catch (e) {
+                return null;
+            }
+        })();
+    """.trimIndent()
+
     fun extractAccountUserJs(): String = """
         (function() {
             try {

@@ -71,6 +71,10 @@ object CgmPortalClient {
 
     @Volatile
     private var cachedDepotMap: Map<String, Pair<String, String>> = emptyMap()
+    @Volatile
+    private var cachedAccountModels: Map<String, String> = emptyMap()
+    @Volatile
+    private var cachedAccountUser: String = ""
 
     private val fallbackKnownDepots: Map<String, Pair<String, String>> by lazy {
         buildLookupMap(
@@ -99,8 +103,41 @@ object CgmPortalClient {
     fun clearSessionCaches() {
         synchronized(sessionLock) {
             cachedDepotMap = emptyMap()
+            cachedAccountModels = emptyMap()
+            cachedAccountUser = ""
             inMemorySessionCookies.clear()
         }
+    }
+
+    fun cacheAccountModels(models: Map<String, String>, accountUser: String = "") {
+        if (models.isNotEmpty()) {
+            cachedAccountModels = LinkedHashMap(models)
+        }
+        if (accountUser.isNotBlank()) {
+            cachedAccountUser = accountUser.trim()
+        }
+    }
+
+    fun cacheAccountModelsFromJsonArray(jsonStr: String, accountUser: String = ""): Map<String, String> {
+        val arr = runCatching { JSONArray(jsonStr) }.getOrNull() ?: return emptyMap()
+        val map = LinkedHashMap<String, String>(arr.length())
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val t = obj.optString("Text", "").trim()
+            val v = obj.opt("Value")?.toString()?.trim().orEmpty()
+            if (t.isNotEmpty() && v.isNotEmpty()) {
+                map[v] = t
+            }
+        }
+        if (map.isNotEmpty()) {
+            cacheAccountModels(map, accountUser)
+        }
+        return map
+    }
+
+    fun getCachedAccountModelsOrNull(): Pair<Map<String, String>, String>? {
+        val m = cachedAccountModels
+        return if (m.isNotEmpty()) m to cachedAccountUser else null
     }
 
     private fun safeGetCookie(url: String): String =
