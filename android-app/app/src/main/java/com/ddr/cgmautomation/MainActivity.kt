@@ -146,6 +146,7 @@ class MainActivity : AppCompatActivity() {
     private var hasShownAutoUpdateDialog: Boolean = false
     private var lastVentelResult: VentelSimLookupResult? = null
     private var traxLookupInFlight: Boolean = false
+    private var pendingQuickLoginMode: String? = null
 
     private val ventelTokenStore = object : VentelTokenStore {
         override fun loadTokens(slot: Int): VentelTokenCache =
@@ -776,7 +777,12 @@ class MainActivity : AppCompatActivity() {
                             runIo { ensureDepotMapUnified(sessionAlreadyVerified = true) }
                         }
                     } else if (hasLogin) {
-                        updateBrowserStatus("Enter credentials + CAPTCHA and tap Login.")
+                        val pendingMode = pendingQuickLoginMode
+                        if (pendingMode != null && view != null) {
+                            tryApplyPendingQuickLogin(view, pendingMode)
+                        } else {
+                            updateBrowserStatus("Enter credentials + CAPTCHA and tap Login.")
+                        }
                     } else {
                         updateBrowserStatus("Loaded ${shortUrl(url)}")
                     }
@@ -961,6 +967,7 @@ class MainActivity : AppCompatActivity() {
         binding.tvAppVersion.text = "App Updates (v$currentVersion)"
         binding.etGithubToken.setText(prefs.githubToken)
         binding.switchAutoSubmit.isChecked = prefs.autoSubmit
+        loadPortalLoginsIntoUi()
         loadVentelSettingsIntoUi()
         applyDeviceModeUi(prefs.deviceMode, resetPreview = true)
 
@@ -1001,9 +1008,39 @@ class MainActivity : AppCompatActivity() {
             updateTraxSmartPreview()
         }
 
+        binding.btnSavePortalLogins.setOnClickListener {
+            savePortalLoginsFromUi()
+        }
+
+        binding.btnAutoLoginBull.setOnClickListener {
+            startQuickPortalLogin(AppPrefs.MODE_GPSBULL)
+        }
+
+        binding.btnAutoLoginTrax.setOnClickListener {
+            startQuickPortalLogin(AppPrefs.MODE_TRAXSMART)
+        }
+
+        binding.btnBrowserLoginBull.setOnClickListener {
+            startQuickPortalLogin(AppPrefs.MODE_GPSBULL)
+        }
+
+        binding.btnBrowserLoginTrax.setOnClickListener {
+            startQuickPortalLogin(AppPrefs.MODE_TRAXSMART)
+        }
+
         binding.btnSaveVentelAccounts.setOnClickListener {
             saveVentelSettingsFromUi()
         }
+
+        val portalDirtyWatcher = object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) = refreshPortalLoginStatus()
+        }
+        binding.etPortalUserBull.addTextChangedListener(portalDirtyWatcher)
+        binding.etPortalPassBull.addTextChangedListener(portalDirtyWatcher)
+        binding.etPortalUserTrax.addTextChangedListener(portalDirtyWatcher)
+        binding.etPortalPassTrax.addTextChangedListener(portalDirtyWatcher)
 
         binding.etGithubToken.setOnFocusChangeListener { _, hasFocus ->
             if (!hasFocus) {
@@ -1239,12 +1276,19 @@ class MainActivity : AppCompatActivity() {
                 if (binding.etGithubToken.text.isNullOrBlank() && prefs.githubToken.isNotBlank()) {
                     binding.etGithubToken.setText(prefs.githubToken)
                 }
+                if (binding.etPortalPassBull.text.isNullOrBlank() && prefs.getPortalPassword(AppPrefs.MODE_GPSBULL).isNotBlank()) {
+                    binding.etPortalPassBull.setText(prefs.getPortalPassword(AppPrefs.MODE_GPSBULL))
+                }
+                if (binding.etPortalPassTrax.text.isNullOrBlank() && prefs.getPortalPassword(AppPrefs.MODE_TRAXSMART).isNotBlank()) {
+                    binding.etPortalPassTrax.setText(prefs.getPortalPassword(AppPrefs.MODE_TRAXSMART))
+                }
                 if (binding.etVentelPass1.text.isNullOrBlank() && prefs.getVentelPassword(1).isNotBlank()) {
                     binding.etVentelPass1.setText(prefs.getVentelPassword(1))
                 }
                 if (binding.etVentelPass2.text.isNullOrBlank() && prefs.getVentelPassword(2).isNotBlank()) {
                     binding.etVentelPass2.setText(prefs.getVentelPassword(2))
                 }
+                refreshPortalLoginStatus()
                 refreshVentelAccountStatus()
                 refreshAuditLogs()
             }
@@ -1341,6 +1385,109 @@ class MainActivity : AppCompatActivity() {
                 updateParsedPreview(binding.etGpsBullInput.text?.toString().orEmpty())
             }
             updateVehicleSectionPreview(binding.etVehicleRegMain.text?.toString().orEmpty())
+        }
+    }
+
+    private fun loadPortalLoginsIntoUi() {
+        val uBull = prefs.getPortalUsername(AppPrefs.MODE_GPSBULL).ifBlank { "Proprietorship" }
+        val uTrax = prefs.getPortalUsername(AppPrefs.MODE_TRAXSMART).ifBlank { "Sparkle" }
+        binding.etPortalUserBull.setText(uBull)
+        binding.etPortalPassBull.setText(prefs.getPortalPassword(AppPrefs.MODE_GPSBULL))
+        binding.etPortalUserTrax.setText(uTrax)
+        binding.etPortalPassTrax.setText(prefs.getPortalPassword(AppPrefs.MODE_TRAXSMART))
+        refreshPortalLoginStatus()
+    }
+
+    private fun savePortalLoginsFromUi() {
+        prefs.setPortalUsername(AppPrefs.MODE_GPSBULL, binding.etPortalUserBull.text?.toString().orEmpty())
+        prefs.setPortalPassword(AppPrefs.MODE_GPSBULL, binding.etPortalPassBull.text?.toString().orEmpty())
+        prefs.setPortalUsername(AppPrefs.MODE_TRAXSMART, binding.etPortalUserTrax.text?.toString().orEmpty())
+        prefs.setPortalPassword(AppPrefs.MODE_TRAXSMART, binding.etPortalPassTrax.text?.toString().orEmpty())
+        refreshPortalLoginStatus()
+        Toast.makeText(this, "CGM portal logins saved encrypted on device!", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun refreshPortalLoginStatus() {
+        val savedUB = prefs.getPortalUsername(AppPrefs.MODE_GPSBULL)
+        val savedPB = prefs.getPortalPassword(AppPrefs.MODE_GPSBULL)
+        val savedUT = prefs.getPortalUsername(AppPrefs.MODE_TRAXSMART)
+        val savedPT = prefs.getPortalPassword(AppPrefs.MODE_TRAXSMART)
+        val hasBull = savedUB.isNotBlank() && savedPB.isNotBlank()
+        val hasTrax = savedUT.isNotBlank() && savedPT.isNotBlank()
+
+        val uiUB = binding.etPortalUserBull.text?.toString().orEmpty().trim()
+        val uiPB = binding.etPortalPassBull.text?.toString().orEmpty().trim()
+        val uiUT = binding.etPortalUserTrax.text?.toString().orEmpty().trim()
+        val uiPT = binding.etPortalPassTrax.text?.toString().orEmpty().trim()
+        val defaultUB = savedUB.ifBlank { "Proprietorship" }
+        val defaultUT = savedUT.ifBlank { "Sparkle" }
+        val hasUnsaved = uiUB != defaultUB || uiPB != savedPB || uiUT != defaultUT || uiPT != savedPT
+
+        val sB = if (hasBull) "Saved ✓" else "Not set"
+        val sT = if (hasTrax) "Saved ✓" else "Not set"
+        if (hasUnsaved) {
+            binding.tvPortalLoginStatus.setTextColor(getColor(R.color.cgm_warning))
+            binding.tvPortalLoginStatus.text = "Unsaved changes — tap Save CGM Logins | Bull: $sB • TraxSmart: $sT"
+        } else {
+            binding.tvPortalLoginStatus.setTextColor(getColor(if (hasBull || hasTrax) R.color.cgm_success else R.color.cgm_warning))
+            binding.tvPortalLoginStatus.text = "GPSBull: $sB | TraxSmart: $sT"
+        }
+    }
+
+    private fun startQuickPortalLogin(mode: String) {
+        val label = if (mode == AppPrefs.MODE_TRAXSMART) "TraxSmart" else "GPSBull"
+        val savedUser = prefs.getPortalUsername(mode)
+        val savedPass = prefs.getPortalPassword(mode)
+        if (savedUser.isBlank() || savedPass.isBlank()) {
+            binding.bottomNav.selectedItemId = R.id.nav_settings
+            binding.tvPortalLoginStatus.setTextColor(getColor(R.color.cgm_error))
+            binding.tvPortalLoginStatus.text = "Save $label username & password here once, then tap $label Login."
+            Toast.makeText(this, "Save $label login in Updates & Log first.", Toast.LENGTH_LONG).show()
+            return
+        }
+
+        val targetToggleId = if (mode == AppPrefs.MODE_TRAXSMART) R.id.btnModeTraxSmart else R.id.btnModeGpsBull
+        if (binding.toggleDeviceMode.checkedButtonId != targetToggleId) {
+            binding.toggleDeviceMode.check(targetToggleId)
+        }
+        prefs.deviceMode = mode
+        applyDeviceModeUi(mode, resetPreview = true)
+
+        // Clear cached account model options so mismatch checks re-read fresh portal options after login.
+        CgmPortalClient.clearSessionCaches()
+        pendingQuickLoginMode = mode
+        lastMainFrameError = ""
+        binding.bottomNav.selectedItemId = R.id.nav_browser
+
+        val wv = activeWebView ?: return
+        wv.evaluateJavascript(PortalScripts.checkLoginStateJs()) { raw ->
+            if (!isUiAlive() || pendingQuickLoginMode != mode) return@evaluateJavascript
+            val hasLogin = parseJsJsonResult(raw).optBoolean("hasLogin", false)
+            if (hasLogin) {
+                tryApplyPendingQuickLogin(wv, mode)
+            } else {
+                updateBrowserStatus("Opening login page for $label...")
+                wv.loadUrl(PortalScripts.BASE_URL)
+            }
+        }
+    }
+
+    private fun tryApplyPendingQuickLogin(view: WebView, mode: String) {
+        val label = if (mode == AppPrefs.MODE_TRAXSMART) "TraxSmart" else "GPSBull"
+        val user = prefs.getPortalUsername(mode)
+        val pass = prefs.getPortalPassword(mode)
+        if (user.isBlank() || pass.isBlank()) {
+            pendingQuickLoginMode = null
+            return
+        }
+        view.evaluateJavascript(PortalScripts.fillLoginCredentialsJs(user, pass)) { raw ->
+            if (!isUiAlive()) return@evaluateJavascript
+            val result = raw?.trim()?.trim('"').orEmpty()
+            if (result == "FILLED") {
+                pendingQuickLoginMode = null
+                updateBrowserStatus("Filled $label login — enter CAPTCHA & tap Login.")
+                Toast.makeText(this, "$label credentials filled! Enter CAPTCHA & Login.", Toast.LENGTH_SHORT).show()
+            }
         }
     }
 
@@ -2446,8 +2593,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun getAppVersionName(): String {
         return runCatching {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "3.2.0"
-        }.getOrDefault("3.2.0")
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "3.3.0"
+        }.getOrDefault("3.3.0")
     }
 
     private fun checkForUpdatesAutomatically() {

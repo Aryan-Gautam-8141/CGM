@@ -1,5 +1,6 @@
 package com.ddr.cgmautomation
 
+import com.ddr.cgmautomation.browser.PortalScripts
 import com.ddr.cgmautomation.network.CgmPortalClient
 import com.ddr.cgmautomation.network.PortalSubmitResult
 import com.ddr.cgmautomation.network.VentelClient
@@ -388,5 +389,19 @@ class TraxSmartVentelTest {
         assertEquals("862567075896006", ocrAcc.pendingOcrImei)
         assertTrue(ocrAcc.recordOcrTexts(listOf("IMEI: 862567075896006")))
         assertEquals("862567075896006", ocrAcc.lockedImei)
+    }
+
+    @Test
+    fun buildsSafePortalLoginAutofillJsWithoutTouchingCaptcha() {
+        val js = PortalScripts.fillLoginCredentialsJs("Sparkle\"User", "P@ss\\word'123")
+        assertTrue(js.contains(""""Sparkle\"User""""))
+        assertTrue(js.contains(""""P@ss\\word'123""""))
+        assertTrue(js.contains("#UserName"))
+        assertTrue(js.contains("#Password"))
+        assertTrue(js.contains("cap.focus()"))
+        // Must never read/solve CaptchaCode or auto-submit the login button
+        assertFalse(js.contains("CaptchaCode"))
+        assertFalse(js.contains("btnlogin"))
+        assertFalse(js.contains(".click("))
     }
 }

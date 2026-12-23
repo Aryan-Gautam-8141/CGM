@@ -18,7 +18,7 @@ Automates **Masters → Device Masters (`Add device`)** and **Masters → Vehicl
 - **PC Wi-Fi Bridge (optional, Bearer-token protected):** Double-click [run_bridge.bat](run_bridge.bat) (or `npm run bridge`) — prints a per-run `Authorization: Bearer <token>` required by `/api/*`.
 
 ## Android App (`android-app/`)
-- **Prebuilt APK (`v3.2.0` — live direct CameraX QR/barcode scanner + persistent credential UX + password eye toggles):** [apk/CGM-Automation-v3.2.0.apk](apk/CGM-Automation-v3.2.0.apk)
+- **Prebuilt APK (`v3.3.0` — 1-tap Bull/TraxSmart CGM login auto-fill buttons + live CameraX QR scanner):** [apk/CGM-Automation-v3.3.0.apk](apk/CGM-Automation-v3.3.0.apk)
 - Includes a built-in `WebView` browser mode (runs directly on the phone) and a PC Wi-Fi Bridge mode (`pc_bridge.js`).
 - Build APK locally with `./gradlew assembleDebug` inside `android-app/` (outputs `app/build/outputs/apk/debug/app-debug.apk`).
 

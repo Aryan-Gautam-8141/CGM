@@ -62,6 +62,26 @@ class AppPrefs(context: Context) {
 
     fun saveVentelTokens(slot: Int, json: String) = saveEncryptedSecret("${KEY_VENTEL_TOKEN_PREFIX}$slot", json)
 
+    fun getPortalUsername(mode: String): String = synchronized(prefsLock) {
+        val key = if (mode == MODE_TRAXSMART) KEY_PORTAL_USER_TRAX else KEY_PORTAL_USER_BULL
+        prefs.getString(key, "").orEmpty().trim()
+    }
+
+    fun setPortalUsername(mode: String, username: String): Unit = synchronized(prefsLock) {
+        val key = if (mode == MODE_TRAXSMART) KEY_PORTAL_USER_TRAX else KEY_PORTAL_USER_BULL
+        prefs.edit().putString(key, username.trim()).commit()
+    }
+
+    fun getPortalPassword(mode: String): String {
+        val key = if (mode == MODE_TRAXSMART) KEY_PORTAL_PASS_TRAX else KEY_PORTAL_PASS_BULL
+        return readEncryptedSecret(key)
+    }
+
+    fun setPortalPassword(mode: String, password: String) {
+        val key = if (mode == MODE_TRAXSMART) KEY_PORTAL_PASS_TRAX else KEY_PORTAL_PASS_BULL
+        saveEncryptedSecret(key, password.trim())
+    }
+
     private fun readEncryptedSecret(key: String): String = synchronized(prefsLock) {
         secretMemoryCache[key]?.let { return@synchronized it }
         val encrypted = prefs.getString(key, null)
@@ -281,6 +301,10 @@ class AppPrefs(context: Context) {
         private const val KEY_VENTEL_PHONE_PREFIX = "ventel_phone_"
         private const val KEY_VENTEL_PASS_PREFIX = "ventel_pass_enc_"
         private const val KEY_VENTEL_TOKEN_PREFIX = "ventel_token_enc_"
+        private const val KEY_PORTAL_USER_BULL = "portal_user_bull"
+        private const val KEY_PORTAL_PASS_BULL = "portal_pass_bull_enc"
+        private const val KEY_PORTAL_USER_TRAX = "portal_user_trax"
+        private const val KEY_PORTAL_PASS_TRAX = "portal_pass_trax_enc"
         private const val KEY_AUDIT_LOGS = "audit_logs"
         private const val KEY_PENDING_LOOKUP_IMEI = "pending_lookup_imei"
         private const val KEY_PENDING_LOOKUP_AT = "pending_lookup_at"

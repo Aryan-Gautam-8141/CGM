@@ -270,4 +270,36 @@ object PortalScripts {
             })();
         """.trimIndent()
     }
+
+    /**
+     * Auto-fills ONLY the portal username & password and focuses the CAPTCHA box.
+     * Never reads, computes, fills, or bypasses the CAPTCHA or submits the login form.
+     */
+    fun fillLoginCredentialsJs(username: String, password: String): String {
+        val uJson = JSONObject.quote(username)
+        val pJson = JSONObject.quote(password)
+        return """
+            (function() {
+                try {
+                    var u = document.querySelector('#UserName, input[name="UserName"]');
+                    var p = document.querySelector('#Password, input[name="Password"]');
+                    if (!u || !p) return 'MISSING';
+                    function setVal(el, v) {
+                        el.value = v;
+                        try { el.dispatchEvent(new Event('input', { bubbles: true })); } catch (e) {}
+                        try { el.dispatchEvent(new Event('change', { bubbles: true })); } catch (e) {}
+                    }
+                    setVal(u, $uJson);
+                    setVal(p, $pJson);
+                    var cap = document.querySelector('#txtCaptcha, #CaptchaInputText');
+                    if (cap && typeof cap.focus === 'function') {
+                        cap.focus();
+                    }
+                    return 'FILLED';
+                } catch (e) {
+                    return 'ERROR';
+                }
+            })();
+        """.trimIndent()
+    }
 }
