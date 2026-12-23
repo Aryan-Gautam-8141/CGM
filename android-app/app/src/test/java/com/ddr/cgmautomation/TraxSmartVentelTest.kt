@@ -481,4 +481,58 @@ class TraxSmartVentelTest {
         val readJs = PortalScripts.readAndClearFetchResultJs("req-1")
         assertTrue(readJs.contains("Page navigated during request"))
     }
+
+    @Test
+    fun isolatesDualSessionCachesAndCookieSnapshotsByMode() {
+        // Model caches for GPSBull and TraxSmart must never overwrite each other
+        CgmPortalClient.cacheAccountModelsFromJsonArray(
+            """[{"Text":"GPSBULL-4G","Value":"102"}]""",
+            accountUser = "Proprietorship",
+            mode = CgmPortalClient.MODE_GPSBULL
+        )
+        CgmPortalClient.cacheAccountModelsFromJsonArray(
+            """[{"Text":"TSINDIA140-4G","Value":"129"}]""",
+            accountUser = "Sparkle",
+            mode = CgmPortalClient.MODE_TRAXSMART
+        )
+
+        val bullCached = CgmPortalClient.getCachedAccountModelsOrNull(CgmPortalClient.MODE_GPSBULL)
+        val traxCached = CgmPortalClient.getCachedAccountModelsOrNull(CgmPortalClient.MODE_TRAXSMART)
+        assertNotNull(bullCached)
+        assertNotNull(traxCached)
+        assertEquals("GPSBULL-4G", bullCached!!.first["102"])
+        assertEquals("Proprietorship", bullCached.second)
+        assertEquals("TSINDIA140-4G", traxCached!!.first["129"])
+        assertEquals("Sparkle", traxCached.second)
+
+        // Cookie snapshots for fallback mode stay completely separate per account
+        CgmPortalClient.saveCookieSnapshot(
+            CgmPortalClient.MODE_GPSBULL,
+            listOf("ASP.NET_SessionId=bull123; .ASPXAUTH=bullauth")
+        )
+        CgmPortalClient.saveCookieSnapshot(
+            CgmPortalClient.MODE_TRAXSMART,
+            listOf("ASP.NET_SessionId=trax999; __RequestVerificationToken=csrf999")
+        )
+        val bullPairs = CgmPortalClient.getCookieSnapshotPairs(CgmPortalClient.MODE_GPSBULL)
+        val traxPairs = CgmPortalClient.getCookieSnapshotPairs(CgmPortalClient.MODE_TRAXSMART)
+        assertTrue(bullPairs.contains("ASP.NET_SessionId=bull123"))
+        assertTrue(bullPairs.contains(".ASPXAUTH=bullauth"))
+        assertTrue(traxPairs.contains("ASP.NET_SessionId=trax999"))
+        assertFalse(traxPairs.contains("ASP.NET_SessionId=bull123"))
+        assertTrue(CgmPortalClient.hasSessionLikeCookie(bullPairs))
+        assertTrue(CgmPortalClient.formatCookieForRestore("ASP.NET_SessionId=bull123").contains("HttpOnly"))
+        assertFalse(CgmPortalClient.formatCookieForRestore("__RequestVerificationToken=abc").contains("HttpOnly"))
+
+        // Clearing GPSBull session cache must NOT clear TraxSmart cache or cookies
+        CgmPortalClient.clearSessionCaches(CgmPortalClient.MODE_GPSBULL)
+        assertNull(CgmPortalClient.getCachedAccountModelsOrNull(CgmPortalClient.MODE_GPSBULL))
+        assertTrue(CgmPortalClient.getCookieSnapshotPairs(CgmPortalClient.MODE_GPSBULL).isEmpty())
+        assertNotNull(CgmPortalClient.getCachedAccountModelsOrNull(CgmPortalClient.MODE_TRAXSMART))
+        assertTrue(CgmPortalClient.getCookieSnapshotPairs(CgmPortalClient.MODE_TRAXSMART).contains("ASP.NET_SessionId=trax999"))
+
+        // Cleanup
+        CgmPortalClient.clearSessionCaches(CgmPortalClient.MODE_TRAXSMART)
+        assertNull(CgmPortalClient.getCachedAccountModelsOrNull(CgmPortalClient.MODE_TRAXSMART))
+    }
 }

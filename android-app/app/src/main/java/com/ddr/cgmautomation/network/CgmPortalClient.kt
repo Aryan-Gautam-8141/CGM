@@ -18,6 +18,7 @@ import java.net.Proxy
 import java.net.URL
 import java.net.URLEncoder
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -66,14 +67,27 @@ object CgmPortalClient {
     const val VEHICLE_GET_DEVICE_LIST_URL = "https://vtmscgm.gujarat.gov.in/VehicleMaster/GetDeviceIdList"
     const val VEHICLE_ADD_URL = "https://vtmscgm.gujarat.gov.in/VehicleMaster/AddData"
 
+    const val MODE_GPSBULL = "GPSBULL"
+    const val MODE_TRAXSMART = "TRAXSMART"
+
     private const val EXPIRED_COOKIE_SENTINEL = "__CGM_EXPIRED__"
     private val sessionLock = Any()
-    private val inMemorySessionCookies = LinkedHashMap<String, String>()
-    private var sessionEpoch: Long = 0L
 
-    private var cachedDepotMap: Map<String, Pair<String, String>> = emptyMap()
-    private var cachedAccountModels: Map<String, String> = emptyMap()
-    private var cachedAccountUser: String = ""
+    private class SessionState {
+        val inMemorySessionCookies = LinkedHashMap<String, String>()
+        var sessionEpoch: Long = 0L
+        var cachedDepotMap: Map<String, Pair<String, String>> = emptyMap()
+        var cachedAccountModels: Map<String, String> = emptyMap()
+        var cachedAccountUser: String = ""
+    }
+
+    private val sessionStates = ConcurrentHashMap<String, SessionState>()
+
+    private fun normalizeMode(mode: String): String =
+        if (mode.equals(MODE_TRAXSMART, ignoreCase = true)) MODE_TRAXSMART else MODE_GPSBULL
+
+    private fun stateFor(mode: String): SessionState =
+        sessionStates.computeIfAbsent(normalizeMode(mode)) { SessionState() }
 
     private fun JSONObject.optNonNullString(key: String): String =
         if (isNull(key)) "" else optString(key, "").trim()
@@ -105,28 +119,34 @@ object CgmPortalClient {
         )
     }
 
-    fun clearSessionCaches() {
+    fun clearSessionCaches(mode: String = MODE_GPSBULL) {
         synchronized(sessionLock) {
-            sessionEpoch += 1L
-            cachedDepotMap = emptyMap()
-            cachedAccountModels = emptyMap()
-            cachedAccountUser = ""
-            inMemorySessionCookies.clear()
+            val s = stateFor(mode)
+            s.sessionEpoch += 1L
+            s.cachedDepotMap = emptyMap()
+            s.cachedAccountModels = emptyMap()
+            s.cachedAccountUser = ""
+            s.inMemorySessionCookies.clear()
         }
     }
 
-    fun cacheAccountModels(models: Map<String, String>, accountUser: String = "") {
+    fun cacheAccountModels(models: Map<String, String>, accountUser: String = "", mode: String = MODE_GPSBULL) {
         synchronized(sessionLock) {
+            val s = stateFor(mode)
             if (models.isNotEmpty()) {
-                cachedAccountModels = LinkedHashMap(models)
+                s.cachedAccountModels = LinkedHashMap(models)
             }
             if (accountUser.isNotBlank()) {
-                cachedAccountUser = accountUser.trim()
+                s.cachedAccountUser = accountUser.trim()
             }
         }
     }
 
-    fun cacheAccountModelsFromJsonArray(jsonStr: String, accountUser: String = ""): Map<String, String> {
+    fun cacheAccountModelsFromJsonArray(
+        jsonStr: String,
+        accountUser: String = "",
+        mode: String = MODE_GPSBULL
+    ): Map<String, String> {
         val arr = runCatching { JSONArray(jsonStr) }.getOrNull() ?: return emptyMap()
         val map = LinkedHashMap<String, String>(arr.length())
         for (i in 0 until arr.length()) {
@@ -138,27 +158,87 @@ object CgmPortalClient {
             }
         }
         if (map.isNotEmpty()) {
-            cacheAccountModels(map, accountUser)
+            cacheAccountModels(map, accountUser, mode)
         }
         return map
     }
 
-    fun getCachedAccountModelsOrNull(): Pair<Map<String, String>, String>? = synchronized(sessionLock) {
-        if (cachedAccountModels.isNotEmpty()) LinkedHashMap(cachedAccountModels) to cachedAccountUser else null
+    fun getCachedAccountModelsOrNull(mode: String = MODE_GPSBULL): Pair<Map<String, String>, String>? = synchronized(sessionLock) {
+        val s = stateFor(mode)
+        if (s.cachedAccountModels.isNotEmpty()) LinkedHashMap(s.cachedAccountModels) to s.cachedAccountUser else null
     }
 
-    private fun safeGetCookie(url: String): String =
-        runCatching { CookieManager.getInstance().getCookie(url).orEmpty() }.getOrDefault("")
+    internal fun parseCookieHeaderToMap(raw: String): LinkedHashMap<String, String> {
+        val out = LinkedHashMap<String, String>()
+        mergeCookieString(out, raw)
+        return out
+    }
 
-    private fun buildCookieHeaderLocked(urlStr: String): String {
+    fun saveCookieSnapshot(mode: String, rawCookieHeaders: List<String>) {
+        synchronized(sessionLock) {
+            val s = stateFor(mode)
+            val merged = LinkedHashMap<String, String>()
+            for (raw in rawCookieHeaders) {
+                mergeCookieString(merged, raw)
+            }
+            s.sessionEpoch += 1L
+            s.inMemorySessionCookies.clear()
+            s.inMemorySessionCookies.putAll(merged)
+        }
+    }
+
+    fun getCookieSnapshotPairs(mode: String): List<String> = synchronized(sessionLock) {
+        stateFor(mode).inMemorySessionCookies.values
+            .filter { it.isNotBlank() && it != EXPIRED_COOKIE_SENTINEL }
+            .toList()
+    }
+
+    internal fun formatCookieForRestore(nameValuePair: String): String {
+        val name = nameValuePair.substringBefore('=').trim().lowercase(Locale.US)
+        val isAuthCookie = name == "asp.net_sessionid" ||
+            name == ".aspxauth" ||
+            name.contains("session") ||
+            name.contains("auth")
+        return if (isAuthCookie) {
+            "$nameValuePair; Path=/; Secure; HttpOnly"
+        } else {
+            "$nameValuePair; Path=/; Secure"
+        }
+    }
+
+    internal fun hasSessionLikeCookie(pairs: List<String>): Boolean =
+        pairs.any { pair ->
+            val name = pair.substringBefore('=').trim().lowercase(Locale.US)
+            val value = pair.substringAfter('=', "").trim()
+            value.isNotEmpty() && (
+                name == "asp.net_sessionid" ||
+                    name == ".aspxauth" ||
+                    name.contains("session") ||
+                    name.contains("auth")
+                )
+        }
+
+    private fun resolveCookieManager(
+        cookieManager: CookieManager?,
+        useGlobalCookieManager: Boolean
+    ): CookieManager? = cookieManager ?: if (useGlobalCookieManager) {
+        runCatching { CookieManager.getInstance() }.getOrNull()
+    } else {
+        null
+    }
+
+    private fun safeGetCookie(cm: CookieManager?, url: String): String =
+        if (cm == null) "" else runCatching { cm.getCookie(url).orEmpty() }.getOrDefault("")
+
+    private fun buildCookieHeaderLocked(mode: String, urlStr: String, cm: CookieManager?): String {
         val merged = LinkedHashMap<String, String>()
-        // Overlay persisted WebView CookieManager cookies first (BASE_URL, then target URL).
-        mergeCookieString(merged, safeGetCookie(BASE_URL))
+        // Overlay persisted CookieManager cookies first (BASE_URL, then target URL).
+        mergeCookieString(merged, safeGetCookie(cm, BASE_URL))
         if (urlStr != BASE_URL) {
-            mergeCookieString(merged, safeGetCookie(urlStr))
+            mergeCookieString(merged, safeGetCookie(cm, urlStr))
         }
         // Rotated or explicitly expired Set-Cookie headers override stale async CookieManager reads.
-        for ((name, pair) in inMemorySessionCookies) {
+        for ((name, pair) in stateFor(mode).inMemorySessionCookies) {
             if (pair == EXPIRED_COOKIE_SENTINEL) {
                 merged.remove(name)
             } else {
@@ -182,14 +262,21 @@ object CgmPortalClient {
         }
     }
 
-    private fun recordSetCookieHeaders(urlStr: String, headers: Map<String?, List<String>>, expectedEpoch: Long) {
+    private fun recordSetCookieHeaders(
+        mode: String,
+        urlStr: String,
+        headers: Map<String?, List<String>>,
+        expectedEpoch: Long,
+        cm: CookieManager?
+    ) {
         val setCookies = headers.entries
             .filter { it.key?.equals("Set-Cookie", ignoreCase = true) == true }
             .flatMap { it.value.orEmpty() }
         if (setCookies.isEmpty()) return
 
         synchronized(sessionLock) {
-            if (sessionEpoch != expectedEpoch) return
+            val s = stateFor(mode)
+            if (s.sessionEpoch != expectedEpoch) return
             for (sc in setCookies) {
                 val parsedCookie = runCatching { HttpCookie.parse(sc).firstOrNull() }.getOrNull() ?: continue
                 val name = parsedCookie.name.trim()
@@ -197,14 +284,14 @@ object CgmPortalClient {
                 val expired = value.isEmpty() || parsedCookie.maxAge == 0L || parsedCookie.hasExpired()
                 if (name.isEmpty()) continue
                 if (expired) {
-                    inMemorySessionCookies[name] = EXPIRED_COOKIE_SENTINEL
+                    s.inMemorySessionCookies[name] = EXPIRED_COOKIE_SENTINEL
                 } else {
-                    inMemorySessionCookies[name] = "$name=$value"
+                    s.inMemorySessionCookies[name] = "$name=$value"
                 }
             }
         }
 
-        val cm = runCatching { CookieManager.getInstance() }.getOrNull() ?: return
+        if (cm == null) return
         val latch = CountDownLatch(setCookies.size)
         for (sc in setCookies) {
             val segments = sc.split(';')
@@ -225,13 +312,19 @@ object CgmPortalClient {
         runCatching { cm.flush() }
     }
 
-    internal fun cookieNamesForDiagnostics(urlStr: String): String = synchronized(sessionLock) {
+    internal fun cookieNamesForDiagnostics(
+        urlStr: String,
+        mode: String = MODE_GPSBULL,
+        cm: CookieManager? = null,
+        useGlobalCookieManager: Boolean = true
+    ): String = synchronized(sessionLock) {
+        val effectiveCm = resolveCookieManager(cm, useGlobalCookieManager)
         val merged = LinkedHashMap<String, String>()
-        mergeCookieString(merged, safeGetCookie(BASE_URL))
+        mergeCookieString(merged, safeGetCookie(effectiveCm, BASE_URL))
         if (urlStr != BASE_URL) {
-            mergeCookieString(merged, safeGetCookie(urlStr))
+            mergeCookieString(merged, safeGetCookie(effectiveCm, urlStr))
         }
-        for ((name, pair) in inMemorySessionCookies) {
+        for ((name, pair) in stateFor(mode).inMemorySessionCookies) {
             if (pair == EXPIRED_COOKIE_SENTINEL) merged.remove(name) else merged[name] = pair
         }
         if (merged.isEmpty()) "none" else merged.keys.joinToString(",")
@@ -280,10 +373,10 @@ object CgmPortalClient {
         }
     }
 
-    internal fun parseDepotMapFromResponse(body: String): DepotMapResult {
+    internal fun parseDepotMapFromResponse(body: String, mode: String = MODE_GPSBULL): DepotMapResult {
         val parsed = extractDepotMapFromHtml(body)
         return if (parsed.isNotEmpty()) {
-            synchronized(sessionLock) { cachedDepotMap = parsed }
+            synchronized(sessionLock) { stateFor(mode).cachedDepotMap = parsed }
             DepotMapResult(ok = true, depotMap = parsed)
         } else {
             DepotMapResult(ok = true, depotMap = fallbackKnownDepots)
@@ -292,11 +385,11 @@ object CgmPortalClient {
 
     fun defaultKnownDepots(): Map<String, Pair<String, String>> = fallbackKnownDepots
 
-    fun getCachedDepotMapOrNull(): Map<String, Pair<String, String>>? = synchronized(sessionLock) {
-        cachedDepotMap.takeIf { it.isNotEmpty() }
+    fun getCachedDepotMapOrNull(mode: String = MODE_GPSBULL): Map<String, Pair<String, String>>? = synchronized(sessionLock) {
+        stateFor(mode).cachedDepotMap.takeIf { it.isNotEmpty() }
     }
 
-    internal fun cacheDepotJsonArray(jsonStr: String): Map<String, Pair<String, String>> {
+    internal fun cacheDepotJsonArray(jsonStr: String, mode: String = MODE_GPSBULL): Map<String, Pair<String, String>> {
         val arr = runCatching { JSONArray(jsonStr) }.getOrNull() ?: return emptyMap()
         val pairs = mutableListOf<Pair<String, String>>()
         for (i in 0 until arr.length()) {
@@ -311,12 +404,17 @@ object CgmPortalClient {
             emptyMap()
         } else {
             buildLookupMap(pairs).also { map ->
-                synchronized(sessionLock) { cachedDepotMap = map }
+                synchronized(sessionLock) { stateFor(mode).cachedDepotMap = map }
             }
         }
     }
 
-    fun testPortalReachability(userAgent: String): String {
+    fun testPortalReachability(
+        userAgent: String,
+        mode: String = MODE_GPSBULL,
+        cookieManager: CookieManager? = null,
+        useGlobalCookieManager: Boolean = true
+    ): String {
         return runCatching {
             val addr = Ipv4TunnelProxy.resolvePreferIpv4("vtmscgm.gujarat.gov.in").hostAddress
             val res = httpRequest(
@@ -325,7 +423,10 @@ object CgmPortalClient {
                 userAgent = userAgent,
                 referer = BASE_URL,
                 body = null,
-                ajax = false
+                ajax = false,
+                mode = mode,
+                cookieManager = cookieManager,
+                useGlobalCookieManager = useGlobalCookieManager
             )
             "IPv4 ($addr) HTTP ${res.code} (${res.body.length} bytes)"
         }.getOrElse { err ->
@@ -333,13 +434,28 @@ object CgmPortalClient {
         }
     }
 
-    fun pingKeepAlive(userAgent: String): UnassignedDevicesResult =
-        fetchUnassignedDevices(userAgent, retryWithWarmup = false, isKeepAlive = true)
+    fun pingKeepAlive(
+        userAgent: String,
+        mode: String = MODE_GPSBULL,
+        cookieManager: CookieManager? = null,
+        useGlobalCookieManager: Boolean = true
+    ): UnassignedDevicesResult =
+        fetchUnassignedDevices(
+            userAgent = userAgent,
+            retryWithWarmup = false,
+            isKeepAlive = true,
+            mode = mode,
+            cookieManager = cookieManager,
+            useGlobalCookieManager = useGlobalCookieManager
+        )
 
     fun fetchUnassignedDevices(
         userAgent: String,
         retryWithWarmup: Boolean = true,
-        isKeepAlive: Boolean = false
+        isKeepAlive: Boolean = false,
+        mode: String = MODE_GPSBULL,
+        cookieManager: CookieManager? = null,
+        useGlobalCookieManager: Boolean = true
     ): UnassignedDevicesResult {
         return runCatching {
             var res = httpRequest(
@@ -349,7 +465,10 @@ object CgmPortalClient {
                 referer = VEHICLE_LIST_URL,
                 body = null,
                 ajax = true,
-                readTimeoutOverrideMs = if (isKeepAlive) 10_000 else 15_000
+                readTimeoutOverrideMs = if (isKeepAlive) 10_000 else 15_000,
+                mode = mode,
+                cookieManager = cookieManager,
+                useGlobalCookieManager = useGlobalCookieManager
             )
             if (res.sessionExpired && retryWithWarmup && res.code != 0) {
                 // Right after DeviceMaster/AddData, warm up the Vehicle Master controller once before declaring expiry.
@@ -360,7 +479,10 @@ object CgmPortalClient {
                     userAgent = userAgent,
                     referer = BASE_URL,
                     body = null,
-                    ajax = false
+                    ajax = false,
+                    mode = mode,
+                    cookieManager = cookieManager,
+                    useGlobalCookieManager = useGlobalCookieManager
                 )
                 if (!warmRes.sessionExpired && warmRes.code in 200..299) {
                     res = httpRequest(
@@ -369,7 +491,10 @@ object CgmPortalClient {
                         userAgent = userAgent,
                         referer = VEHICLE_LIST_URL,
                         body = null,
-                        ajax = true
+                        ajax = true,
+                        mode = mode,
+                        cookieManager = cookieManager,
+                        useGlobalCookieManager = useGlobalCookieManager
                     )
                 }
             }
@@ -386,8 +511,13 @@ object CgmPortalClient {
         }
     }
 
-    fun ensureDepotMap(userAgent: String): DepotMapResult {
-        getCachedDepotMapOrNull()?.let { existing ->
+    fun ensureDepotMap(
+        userAgent: String,
+        mode: String = MODE_GPSBULL,
+        cookieManager: CookieManager? = null,
+        useGlobalCookieManager: Boolean = true
+    ): DepotMapResult {
+        getCachedDepotMapOrNull(mode)?.let { existing ->
             return DepotMapResult(ok = true, depotMap = existing)
         }
 
@@ -398,7 +528,10 @@ object CgmPortalClient {
                 userAgent = userAgent,
                 referer = BASE_URL,
                 body = null,
-                ajax = false
+                ajax = false,
+                mode = mode,
+                cookieManager = cookieManager,
+                useGlobalCookieManager = useGlobalCookieManager
             )
             if (res.sessionExpired) {
                 return@runCatching DepotMapResult(
@@ -410,7 +543,7 @@ object CgmPortalClient {
             if (res.code !in 200..299) {
                 return@runCatching DepotMapResult(ok = false, error = "HTTP ${res.code} loading district list")
             }
-            parseDepotMapFromResponse(res.body)
+            parseDepotMapFromResponse(res.body, mode)
         }.getOrElse { err ->
             if (fallbackKnownDepots.isNotEmpty()) {
                 DepotMapResult(ok = true, depotMap = fallbackKnownDepots)
@@ -468,7 +601,13 @@ object CgmPortalClient {
         )
     )
 
-    fun submitDevice(device: DeviceEntry, userAgent: String): PortalSubmitResult {
+    fun submitDevice(
+        device: DeviceEntry,
+        userAgent: String,
+        mode: String = MODE_GPSBULL,
+        cookieManager: CookieManager? = null,
+        useGlobalCookieManager: Boolean = true
+    ): PortalSubmitResult {
         val body = buildDeviceFormEncoded(device)
         return runCatching {
             val res = httpRequest(
@@ -478,7 +617,10 @@ object CgmPortalClient {
                 referer = DEVICE_LIST_URL,
                 body = body,
                 ajax = true,
-                readTimeoutOverrideMs = 25_000
+                readTimeoutOverrideMs = 25_000,
+                mode = mode,
+                cookieManager = cookieManager,
+                useGlobalCookieManager = useGlobalCookieManager
             )
             if (res.sessionExpired) {
                 return@runCatching PortalSubmitResult(
@@ -565,7 +707,10 @@ object CgmPortalClient {
         vehicle: VehicleEntry,
         deviceSrNoVal: String,
         depotId: String,
-        userAgent: String
+        userAgent: String,
+        mode: String = MODE_GPSBULL,
+        cookieManager: CookieManager? = null,
+        useGlobalCookieManager: Boolean = true
     ): PortalSubmitResult {
         val body = buildVehicleFormEncoded(vehicle, deviceSrNoVal, depotId)
         return runCatching {
@@ -576,7 +721,10 @@ object CgmPortalClient {
                 referer = VEHICLE_LIST_URL,
                 body = body,
                 ajax = true,
-                readTimeoutOverrideMs = 25_000
+                readTimeoutOverrideMs = 25_000,
+                mode = mode,
+                cookieManager = cookieManager,
+                useGlobalCookieManager = useGlobalCookieManager
             )
             if (res.sessionExpired) {
                 return@runCatching PortalSubmitResult(
@@ -918,11 +1066,15 @@ object CgmPortalClient {
         referer: String,
         body: String?,
         ajax: Boolean,
-        readTimeoutOverrideMs: Int = 15_000
+        readTimeoutOverrideMs: Int = 15_000,
+        mode: String = MODE_GPSBULL,
+        cookieManager: CookieManager? = null,
+        useGlobalCookieManager: Boolean = true
     ): HttpRes {
         require(isAllowedPortalUrl(urlStr)) { "Blocked non-portal URL: $urlStr" }
+        val effectiveCm = resolveCookieManager(cookieManager, useGlobalCookieManager)
         val (cookie, reqEpoch) = synchronized(sessionLock) {
-            buildCookieHeaderLocked(urlStr) to sessionEpoch
+            buildCookieHeaderLocked(mode, urlStr, effectiveCm) to stateFor(mode).sessionEpoch
         }
         if (cookie.isBlank() && urlStr != BASE_URL) {
             return HttpRes(
@@ -966,11 +1118,11 @@ object CgmPortalClient {
             }
             val code = conn.responseCode
             val location = conn.getHeaderField("Location").orEmpty()
-            recordSetCookieHeaders(urlStr, conn.headerFields, reqEpoch)
+            recordSetCookieHeaders(mode, urlStr, conn.headerFields, reqEpoch, effectiveCm)
 
             if (code in 300..399 || code == 401) {
                 val expired = classifySessionExpired(code, location, "", ajax)
-                val cookiesMeta = cookieNamesForDiagnostics(urlStr)
+                val cookiesMeta = cookieNamesForDiagnostics(urlStr, mode, effectiveCm, useGlobalCookieManager = false)
                 val detail = if (location.isNotBlank()) {
                     "HTTP $code -> $location (cookies: $cookiesMeta)"
                 } else {
@@ -987,7 +1139,7 @@ object CgmPortalClient {
             }
             val expired = classifySessionExpired(code, location, text, ajax)
             val reason = if (expired) {
-                "HTTP $code login HTML on ${URL(urlStr).path} (cookies: ${cookieNamesForDiagnostics(urlStr)})"
+                "HTTP $code login HTML on ${URL(urlStr).path} (cookies: ${cookieNamesForDiagnostics(urlStr, mode, effectiveCm, useGlobalCookieManager = false)})"
             } else if (code !in 200..299) {
                 val snippet = summarizeHttpErrorBody(text)
                 if (snippet.isNotEmpty()) "HTTP $code on ${URL(urlStr).path}: $snippet" else "HTTP $code on ${URL(urlStr).path}"
