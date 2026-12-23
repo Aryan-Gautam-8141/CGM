@@ -2,6 +2,7 @@ package com.ddr.cgmautomation
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.app.NotificationManager
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -47,7 +48,6 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
-import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.webkit.ProxyConfig
@@ -70,8 +70,10 @@ import com.ddr.cgmautomation.network.VentelTokenCache
 import com.ddr.cgmautomation.network.VentelTokenStore
 import com.ddr.cgmautomation.parser.GpsBullParser
 import com.ddr.cgmautomation.parser.RtoMapping
+import com.ddr.cgmautomation.parser.ScannedDeviceIds
 import com.ddr.cgmautomation.parser.TraxSmartParser
 import com.ddr.cgmautomation.parser.VentelSimLookupResult
+import com.ddr.cgmautomation.scanner.QrScannerActivity
 import com.ddr.cgmautomation.scanner.TraxSmartScanner
 import com.ddr.cgmautomation.service.CapturedBotBlock
 import com.ddr.cgmautomation.service.GpsBullBotBridge
@@ -143,8 +145,6 @@ class MainActivity : AppCompatActivity() {
     private var hasAutoCheckedUpdate: Boolean = false
     private var hasShownAutoUpdateDialog: Boolean = false
     private var lastVentelResult: VentelSimLookupResult? = null
-    private var currentScanTempFile: File? = null
-    private var pendingCameraImageUri: Uri? = null
     private var traxLookupInFlight: Boolean = false
 
     private val ventelTokenStore = object : VentelTokenStore {
@@ -170,18 +170,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private val takePictureLauncher = registerForActivityResult(
-        ActivityResultContracts.TakePicture()
-    ) { success ->
-        val uri = pendingCameraImageUri
-        val tempFile = currentScanTempFile
-        pendingCameraImageUri = null
-        currentScanTempFile = null
-        if (success && uri != null) {
-            scanTraxSmartImage(uri, cleanupFile = tempFile)
-        } else {
-            runCatching { tempFile?.delete() }
-        }
+    private val liveScannerLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode != Activity.RESULT_OK) return@registerForActivityResult
+        val data = result.data ?: return@registerForActivityResult
+        val imei = data.getStringExtra(QrScannerActivity.EXTRA_IMEI).orEmpty().trim()
+        val iccid = data.getStringExtra(QrScannerActivity.EXTRA_ICCID).orEmpty().trim().uppercase(Locale.US)
+        handleScannedDeviceIds(ScannedDeviceIds(imei = imei, iccid = iccid))
     }
 
     private val pickGalleryLauncher = registerForActivityResult(
@@ -1009,6 +1005,25 @@ class MainActivity : AppCompatActivity() {
             saveVentelSettingsFromUi()
         }
 
+        binding.etGithubToken.setOnFocusChangeListener { _, hasFocus ->
+            if (!hasFocus) {
+                val entered = binding.etGithubToken.text?.toString().orEmpty().trim()
+                if (entered != prefs.githubToken) {
+                    prefs.githubToken = entered
+                }
+            }
+        }
+
+        val ventelDirtyWatcher = object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) = refreshVentelAccountStatus()
+        }
+        binding.etVentelPhone1.addTextChangedListener(ventelDirtyWatcher)
+        binding.etVentelPass1.addTextChangedListener(ventelDirtyWatcher)
+        binding.etVentelPhone2.addTextChangedListener(ventelDirtyWatcher)
+        binding.etVentelPass2.addTextChangedListener(ventelDirtyWatcher)
+
         val traxWatcher = object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
@@ -1221,6 +1236,15 @@ class MainActivity : AppCompatActivity() {
             }
             R.id.nav_settings -> {
                 binding.tabSettings.bringToFront()
+                if (binding.etGithubToken.text.isNullOrBlank() && prefs.githubToken.isNotBlank()) {
+                    binding.etGithubToken.setText(prefs.githubToken)
+                }
+                if (binding.etVentelPass1.text.isNullOrBlank() && prefs.getVentelPassword(1).isNotBlank()) {
+                    binding.etVentelPass1.setText(prefs.getVentelPassword(1))
+                }
+                if (binding.etVentelPass2.text.isNullOrBlank() && prefs.getVentelPassword(2).isNotBlank()) {
+                    binding.etVentelPass2.setText(prefs.getVentelPassword(2))
+                }
                 refreshVentelAccountStatus()
                 refreshAuditLogs()
             }
@@ -1345,14 +1369,32 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshVentelAccountStatus() {
-        val a1 = prefs.getVentelPhone(1).isNotBlank() && prefs.getVentelPassword(1).isNotBlank()
-        val a2 = prefs.getVentelPhone(2).isNotBlank() && prefs.getVentelPassword(2).isNotBlank()
+        val savedP1 = prefs.getVentelPhone(1)
+        val savedPw1 = prefs.getVentelPassword(1)
+        val savedP2 = prefs.getVentelPhone(2)
+        val savedPw2 = prefs.getVentelPassword(2)
+        val a1 = savedP1.isNotBlank() && savedPw1.isNotBlank()
+        val a2 = savedP2.isNotBlank() && savedPw2.isNotBlank()
         val c1 = VentelTokenCache.fromJson(prefs.loadVentelTokens(1)).isRefreshValid()
         val c2 = VentelTokenCache.fromJson(prefs.loadVentelTokens(2)).isRefreshValid()
-        val s1 = if (!a1) "Not set" else if (c1) "Ready (token cached)" else "Configured"
-        val s2 = if (!a2) "Not set" else if (c2) "Ready (token cached)" else "Configured"
-        binding.tvVentelAccountStatus.setTextColor(getColor(if (a1 || a2) R.color.cgm_success else R.color.cgm_warning))
-        binding.tvVentelAccountStatus.text = "Account 1: $s1 | Account 2: $s2"
+        val s1 = if (!a1) "Not set" else if (c1) "Saved ✓ (token ready)" else "Saved ✓"
+        val s2 = if (!a2) "Not set" else if (c2) "Saved ✓ (token ready)" else "Saved ✓"
+
+        val uiP1 = binding.etVentelPhone1.text?.toString().orEmpty().trim()
+        val uiPw1 = binding.etVentelPass1.text?.toString().orEmpty().trim()
+        val uiP2 = binding.etVentelPhone2.text?.toString().orEmpty().trim()
+        val uiPw2 = binding.etVentelPass2.text?.toString().orEmpty().trim()
+        val defaultP1 = savedP1.ifBlank { "7016478441" }
+        val defaultP2 = savedP2.ifBlank { "7046124159" }
+        val hasUnsaved = uiP1 != defaultP1 || uiPw1 != savedPw1 || uiP2 != defaultP2 || uiPw2 != savedPw2
+
+        if (hasUnsaved) {
+            binding.tvVentelAccountStatus.setTextColor(getColor(R.color.cgm_warning))
+            binding.tvVentelAccountStatus.text = "Unsaved changes — tap Save Ventel Accounts | A1: $s1 • A2: $s2"
+        } else {
+            binding.tvVentelAccountStatus.setTextColor(getColor(if (a1 || a2) R.color.cgm_success else R.color.cgm_warning))
+            binding.tvVentelAccountStatus.text = "Account 1: $s1 | Account 2: $s2"
+        }
     }
 
     private fun getConfiguredVentelAccounts(): List<VentelAccountConfig> = listOf(
@@ -1370,17 +1412,35 @@ class MainActivity : AppCompatActivity() {
 
     private fun launchCameraScanInternal() {
         runCatching {
-            val scanDir = File(cacheDir, "scans").apply { mkdirs() }
-            val tempFile = File.createTempFile("trax_scan_", ".jpg", scanDir)
-            val uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", tempFile)
-            currentScanTempFile = tempFile
-            pendingCameraImageUri = uri
-            takePictureLauncher.launch(uri)
+            liveScannerLauncher.launch(Intent(this, QrScannerActivity::class.java))
         }.onFailure { err ->
-            currentScanTempFile?.delete()
-            currentScanTempFile = null
-            pendingCameraImageUri = null
-            showErrorDialog("Camera Error", err.message ?: "Unable to open camera.")
+            showErrorDialog("Camera Error", err.message ?: "Unable to open live scanner.")
+        }
+    }
+
+    private fun handleScannedDeviceIds(ids: ScannedDeviceIds) {
+        if (ids.imei.isNotEmpty()) binding.etTraxImei.setText(ids.imei)
+        if (ids.iccid.isNotEmpty()) binding.etTraxIccid.setText(ids.iccid)
+        when {
+            ids.imei.isNotEmpty() && ids.iccid.isNotEmpty() -> {
+                binding.tvTraxLookupStatus.setTextColor(getColor(R.color.cgm_success))
+                binding.tvTraxLookupStatus.text = "Scanned IMEI & ICCID! Fetching SIMs from Ventel..."
+                fetchVentelSimDetailsAsync(onReady = null)
+            }
+            ids.iccid.isNotEmpty() -> {
+                binding.tvTraxLookupStatus.setTextColor(getColor(R.color.cgm_warning))
+                binding.tvTraxLookupStatus.text = "Scanned ICCID (IMEI missing — will try Ventel too)..."
+                fetchVentelSimDetailsAsync(onReady = null)
+            }
+            ids.imei.isNotEmpty() -> {
+                binding.tvTraxLookupStatus.setTextColor(getColor(R.color.cgm_warning))
+                binding.tvTraxLookupStatus.text = "Scanned IMEI. Fetching SIMs from Ventel..."
+                fetchVentelSimDetailsAsync(onReady = null)
+            }
+            else -> {
+                binding.tvTraxLookupStatus.setTextColor(getColor(R.color.cgm_error))
+                binding.tvTraxLookupStatus.text = "Could not find IMEI or ICCID. Try scanning closer or use flash."
+            }
         }
     }
 
@@ -1396,29 +1456,7 @@ class MainActivity : AppCompatActivity() {
                 binding.btnTraxScanCamera.isEnabled = true
                 binding.btnTraxImportGallery.isEnabled = true
                 result.onSuccess { ids ->
-                    if (ids.imei.isNotEmpty()) binding.etTraxImei.setText(ids.imei)
-                    if (ids.iccid.isNotEmpty()) binding.etTraxIccid.setText(ids.iccid)
-                    when {
-                        ids.imei.isNotEmpty() && ids.iccid.isNotEmpty() -> {
-                            binding.tvTraxLookupStatus.setTextColor(getColor(R.color.cgm_success))
-                            binding.tvTraxLookupStatus.text = "Scanned IMEI & ICCID! Fetching SIMs from Ventel..."
-                            fetchVentelSimDetailsAsync(onReady = null)
-                        }
-                        ids.iccid.isNotEmpty() -> {
-                            binding.tvTraxLookupStatus.setTextColor(getColor(R.color.cgm_warning))
-                            binding.tvTraxLookupStatus.text = "Scanned ICCID (IMEI missing — will try Ventel too)..."
-                            fetchVentelSimDetailsAsync(onReady = null)
-                        }
-                        ids.imei.isNotEmpty() -> {
-                            binding.tvTraxLookupStatus.setTextColor(getColor(R.color.cgm_warning))
-                            binding.tvTraxLookupStatus.text = "Scanned IMEI. Fetching SIMs from Ventel..."
-                            fetchVentelSimDetailsAsync(onReady = null)
-                        }
-                        else -> {
-                            binding.tvTraxLookupStatus.setTextColor(getColor(R.color.cgm_error))
-                            binding.tvTraxLookupStatus.text = "Could not find IMEI or ICCID. Try a closer, clearer photo."
-                        }
-                    }
+                    handleScannedDeviceIds(ids)
                 }.onFailure { err ->
                     binding.tvTraxLookupStatus.setTextColor(getColor(R.color.cgm_error))
                     binding.tvTraxLookupStatus.text = "Scan failed: ${err.message ?: "Unable to read image"}"
@@ -2408,8 +2446,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun getAppVersionName(): String {
         return runCatching {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "3.1.1"
-        }.getOrDefault("3.1.1")
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "3.2.0"
+        }.getOrDefault("3.2.0")
     }
 
     private fun checkForUpdatesAutomatically() {
@@ -2928,8 +2966,6 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         isActivityClosing = true
-        runCatching { currentScanTempFile?.delete() }
-        currentScanTempFile = null
         completeSilentNav(errorMsg = "Activity closing.")
         handler.removeCallbacksAndMessages(null)
         dismissActiveDialogSafely()

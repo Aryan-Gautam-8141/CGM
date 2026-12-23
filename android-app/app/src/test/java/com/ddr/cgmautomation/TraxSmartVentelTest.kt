@@ -7,6 +7,7 @@ import com.ddr.cgmautomation.network.VentelTokenCache
 import com.ddr.cgmautomation.parser.GpsBullParser
 import com.ddr.cgmautomation.parser.RtoMapping
 import com.ddr.cgmautomation.parser.TraxSmartParser
+import com.ddr.cgmautomation.scanner.LiveScanAccumulator
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -360,5 +361,32 @@ class TraxSmartVentelTest {
         assertTrue(diag.contains("data=[nested,weirdSecretField]"))
         assertFalse(diag.contains("SUPER_SECRET_VALUE"))
         assertFalse(diag.contains("NOPE"))
+    }
+
+    @Test
+    fun accumulatesLiveQrSplitBarcodesAndRequiresTwoOcrMatches() {
+        // Single QR containing both IDs completes in one read
+        val qrAcc = LiveScanAccumulator()
+        assertTrue(qrAcc.recordBarcodeTexts(listOf("IMEI: 862567075896006\nICCID: 89911026066651519830F")))
+        assertTrue(qrAcc.isComplete())
+        assertEquals("862567075896006", qrAcc.snapshot().imei)
+        assertEquals("89911026066651519830F", qrAcc.snapshot().iccid)
+
+        // Separate 1D barcodes accumulate across frames
+        val splitAcc = LiveScanAccumulator()
+        assertTrue(splitAcc.recordBarcodeTexts(listOf("89911026066651519830F")))
+        assertFalse(splitAcc.isComplete())
+        assertTrue(splitAcc.hasAny())
+        assertTrue(splitAcc.recordBarcodeTexts(listOf("862567075896006")))
+        assertTrue(splitAcc.isComplete())
+        assertEquals("862567075896006", splitAcc.snapshot().imei)
+
+        // OCR requires 2 matching reads before locking to guard against blurry frames
+        val ocrAcc = LiveScanAccumulator()
+        assertFalse(ocrAcc.recordOcrTexts(listOf("IMEI: 862567075896006")))
+        assertEquals("", ocrAcc.lockedImei)
+        assertEquals("862567075896006", ocrAcc.pendingOcrImei)
+        assertTrue(ocrAcc.recordOcrTexts(listOf("IMEI: 862567075896006")))
+        assertEquals("862567075896006", ocrAcc.lockedImei)
     }
 }

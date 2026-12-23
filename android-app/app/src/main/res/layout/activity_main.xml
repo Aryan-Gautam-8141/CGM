@@ -341,7 +341,7 @@
                                 android:layout_height="wrap_content"
                                 android:layout_marginEnd="6dp"
                                 android:layout_weight="1"
-                                android:text="Scan Camera" />
+                                android:text="Scan QR Live" />
 
                             <com.google.android.material.button.MaterialButton
                                 android:id="@+id/btnTraxImportGallery"
@@ -726,7 +726,9 @@
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="8dp"
-                            android:hint="Optional GitHub Token (only for private repo)">
+                            android:hint="Optional GitHub Token (only for private repo)"
+                            app:endIconMode="password_toggle"
+                            app:endIconTint="@color/cgm_muted">
 
                             <com.google.android.material.textfield.TextInputEditText
                                 android:id="@+id/etGithubToken"
@@ -797,7 +799,7 @@
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="2dp"
-                            android:text="Saved encrypted on this phone (Android Keystore). Tokens auto-refresh (90 days) and silently re-login."
+                            android:text="Saved permanently &amp; encrypted on this phone (survives restarts &amp; updates). Tap eye icon to show/hide password."
                             android:textColor="@color/cgm_muted"
                             android:textSize="11sp" />
 
@@ -823,7 +825,9 @@
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="6dp"
-                            android:hint="Account 1 Password">
+                            android:hint="Account 1 Password"
+                            app:endIconMode="password_toggle"
+                            app:endIconTint="@color/cgm_muted">
 
                             <com.google.android.material.textfield.TextInputEditText
                                 android:id="@+id/etVentelPass1"
@@ -856,7 +860,9 @@
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="6dp"
-                            android:hint="Account 2 Password">
+                            android:hint="Account 2 Password"
+                            app:endIconMode="password_toggle"
+                            app:endIconTint="@color/cgm_muted">
 
                             <com.google.android.material.textfield.TextInputEditText
                                 android:id="@+id/etVentelPass2"

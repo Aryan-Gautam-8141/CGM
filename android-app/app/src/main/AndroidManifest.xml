@@ -50,6 +50,11 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".scanner.QrScannerActivity"
+            android:exported="false"
+            android:theme="@style/Theme.CGMAutomation" />
+
         <service
             android:name=".service.GpsBullNotificationListener"
             android:exported="true"

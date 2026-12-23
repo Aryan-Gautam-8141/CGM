@@ -41,7 +41,7 @@ class AppPrefs(context: Context) {
     fun setVentelPhone(slot: Int, phone: String) = synchronized(prefsLock) {
         val clean = phone.trim()
         val prev = prefs.getString("${KEY_VENTEL_PHONE_PREFIX}$slot", "").orEmpty().trim()
-        prefs.edit().putString("${KEY_VENTEL_PHONE_PREFIX}$slot", clean).apply()
+        prefs.edit().putString("${KEY_VENTEL_PHONE_PREFIX}$slot", clean).commit()
         if (prev != clean) {
             saveEncryptedSecret("${KEY_VENTEL_TOKEN_PREFIX}$slot", "")
         }
@@ -65,20 +65,31 @@ class AppPrefs(context: Context) {
     private fun readEncryptedSecret(key: String): String = synchronized(prefsLock) {
         secretMemoryCache[key]?.let { return@synchronized it }
         val encrypted = prefs.getString(key, null)
-        val decrypted = if (!encrypted.isNullOrBlank()) decryptFromStorage(encrypted).orEmpty() else ""
-        secretMemoryCache[key] = decrypted
-        decrypted
+        if (encrypted.isNullOrBlank()) {
+            secretMemoryCache[key] = ""
+            return@synchronized ""
+        }
+        val decrypted = decryptFromStorage(encrypted)
+        if (decrypted != null) {
+            secretMemoryCache[key] = decrypted
+            return@synchronized decrypted
+        }
+        // Do not cache empty string on a transient Keystore failure so a later read can recover.
+        ""
     }
 
     private fun saveEncryptedSecret(key: String, value: String) = synchronized(prefsLock) {
-        secretMemoryCache[key] = value
         if (value.isEmpty()) {
-            prefs.edit().remove(key).apply()
+            secretMemoryCache[key] = ""
+            prefs.edit().remove(key).commit()
             return@synchronized
         }
         val encrypted = encryptForStorage(value)
         if (encrypted != null) {
-            prefs.edit().putString(key, encrypted).apply()
+            secretMemoryCache[key] = value
+            prefs.edit().putString(key, encrypted).commit()
+        } else {
+            secretMemoryCache[key] = value
         }
     }
 
@@ -87,9 +98,12 @@ class AppPrefs(context: Context) {
 
         val encrypted = prefs.getString(KEY_TOKEN_ENC, null)
         if (!encrypted.isNullOrBlank()) {
-            val decrypted = decryptFromStorage(encrypted).orEmpty()
-            inMemoryToken = decrypted
-            return decrypted
+            val decrypted = decryptFromStorage(encrypted)
+            if (decrypted != null) {
+                inMemoryToken = decrypted
+                return decrypted
+            }
+            return ""
         }
 
         // Migrate any legacy plaintext token into encrypted storage and remove the plaintext entry.
@@ -102,18 +116,18 @@ class AppPrefs(context: Context) {
         return ""
     }
 
-    private fun saveToken(token: String) = synchronized(prefsLock) {
+    private fun saveToken(token: String): Unit = synchronized(prefsLock) {
         inMemoryToken = token
         if (token.isEmpty()) {
-            prefs.edit().remove(KEY_TOKEN_ENC).remove(KEY_TOKEN_LEGACY).apply()
-            return
+            prefs.edit().remove(KEY_TOKEN_ENC).remove(KEY_TOKEN_LEGACY).commit()
+            return@synchronized
         }
         val encrypted = encryptForStorage(token)
         if (encrypted != null) {
-            prefs.edit().putString(KEY_TOKEN_ENC, encrypted).remove(KEY_TOKEN_LEGACY).apply()
+            prefs.edit().putString(KEY_TOKEN_ENC, encrypted).remove(KEY_TOKEN_LEGACY).commit()
         } else {
             // Never fall back to persisting credentials in plaintext; keep in memory only for this session.
-            prefs.edit().remove(KEY_TOKEN_LEGACY).apply()
+            prefs.edit().remove(KEY_TOKEN_LEGACY).commit()
         }
     }
 
