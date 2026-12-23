@@ -11,14 +11,14 @@ object PortalScripts {
 
     fun checkLoginStateJs(): String = """
         (function() {
-            var url = (window.location.href || '').toLowerCase();
+            var path = (window.location.pathname || '').toLowerCase();
             var hasLoggedInMenu = !!document.querySelector('a[href*="DeviceMaster"], a[href*="VehicleMaster"], a[href*="Logout"], a[href*="LogOff"]');
             var hasCaptchaOrLoginBtn = !!document.querySelector('#txtCaptcha, #CaptchaCode, #btnlogin, #CaptchaInputText, img[src*="Captcha"]');
             var hasPassword = !!document.querySelector('input[type="password"]');
             var hasLogin = !hasLoggedInMenu && (hasCaptchaOrLoginBtn || hasPassword);
-            var loggedIn = !hasLogin && (hasLoggedInMenu || url.indexOf('/dashboard') >= 0 || url.indexOf('/devicemaster/') >= 0 || url.indexOf('/vehiclemaster/') >= 0);
+            var loggedIn = !hasLogin && (hasLoggedInMenu || path.indexOf('/dashboard') >= 0 || path.indexOf('/devicemaster/') >= 0 || path.indexOf('/vehiclemaster/') >= 0);
             return JSON.stringify({
-                url: url,
+                url: (window.location.href || '').toLowerCase(),
                 hasLogin: hasLogin,
                 hasLoggedInMenu: hasLoggedInMenu,
                 loggedIn: loggedIn
@@ -121,58 +121,84 @@ object PortalScripts {
             (function() {
                 var cfg = $cfg;
                 window.__cgmFetchResults = window.__cgmFetchResults || {};
-                delete window.__cgmFetchResults[cfg.reqId];
-                var headers = {};
-                headers['Accept'] = cfg.ajax ? '*/*' : 'text/html,*/*';
-                if (cfg.ajax) headers['X-Requested-With'] = 'XMLHttpRequest';
-                if (cfg.body !== null) headers['Content-Type'] = 'application/x-www-form-urlencoded; charset=UTF-8';
-                var reqBody = cfg.body;
-                if (reqBody !== null && reqBody.indexOf('__RequestVerificationToken=') < 0) {
-                    var tokenEl = document.querySelector('input[name="__RequestVerificationToken"]');
-                    if (tokenEl && tokenEl.value) {
-                        reqBody = reqBody + (reqBody.length ? '&' : '') +
-                            '__RequestVerificationToken=' + encodeURIComponent(tokenEl.value);
-                    }
+                window.__cgmFetchResults[cfg.reqId] = "__PENDING__";
+                var delivered = false;
+                function deliver(payload) {
+                    if (delivered) return;
+                    delivered = true;
+                    try {
+                        if (window.__cgmBridge && typeof window.__cgmBridge.onFetchResult === 'function') {
+                            delete window.__cgmFetchResults[cfg.reqId];
+                            window.__cgmBridge.onFetchResult(cfg.reqId, payload);
+                            return;
+                        }
+                    } catch (e) {}
+                    try { window.__cgmFetchResults[cfg.reqId] = payload; } catch (e2) {}
                 }
-                var controller = (typeof AbortController === 'function') ? new AbortController() : null;
-                var timer = controller ? setTimeout(function() { controller.abort(); }, 25000) : null;
-                var opts = {
-                    method: cfg.method,
-                    credentials: 'same-origin',
-                    cache: 'no-store',
-                    redirect: 'follow',
-                    headers: headers
-                };
-                if (controller) opts.signal = controller.signal;
-                if (reqBody !== null) opts.body = reqBody;
-                fetch(cfg.url, opts)
-                    .then(function(res) {
-                        return res.text().then(function(txt) {
-                            if (timer) clearTimeout(timer);
-                            window.__cgmFetchResults[cfg.reqId] = JSON.stringify({
-                                done: true,
-                                ok: res.ok,
-                                status: res.status,
-                                url: res.url || '',
-                                redirected: !!res.redirected,
-                                referer: window.location.href || '',
-                                body: txt.slice(0, 1000000)
+                try {
+                    var headers = {};
+                    headers['Accept'] = cfg.ajax ? '*/*' : 'text/html,*/*';
+                    if (cfg.ajax) headers['X-Requested-With'] = 'XMLHttpRequest';
+                    if (cfg.body !== null) headers['Content-Type'] = 'application/x-www-form-urlencoded; charset=UTF-8';
+                    var reqBody = cfg.body;
+                    if (reqBody !== null && reqBody.indexOf('__RequestVerificationToken=') < 0) {
+                        var tokenEl = document.querySelector('input[name="__RequestVerificationToken"]');
+                        if (tokenEl && tokenEl.value) {
+                            reqBody = reqBody + (reqBody.length ? '&' : '') +
+                                '__RequestVerificationToken=' + encodeURIComponent(tokenEl.value);
+                        }
+                    }
+                    var controller = (typeof AbortController === 'function') ? new AbortController() : null;
+                    var timer = controller ? setTimeout(function() { controller.abort(); }, 25000) : null;
+                    var opts = {
+                        method: cfg.method,
+                        credentials: 'same-origin',
+                        cache: 'no-store',
+                        redirect: 'follow',
+                        headers: headers
+                    };
+                    if (controller) opts.signal = controller.signal;
+                    if (reqBody !== null) opts.body = reqBody;
+                    fetch(cfg.url, opts)
+                        .then(function(res) {
+                            return res.text().then(function(txt) {
+                                if (timer) clearTimeout(timer);
+                                deliver(JSON.stringify({
+                                    done: true,
+                                    ok: res.ok,
+                                    status: res.status,
+                                    url: res.url || '',
+                                    redirected: !!res.redirected,
+                                    referer: window.location.href || '',
+                                    body: txt.slice(0, 1000000)
+                                }));
                             });
+                        })
+                        .catch(function(err) {
+                            if (timer) clearTimeout(timer);
+                            deliver(JSON.stringify({
+                                done: true,
+                                ok: false,
+                                status: 0,
+                                url: '',
+                                redirected: false,
+                                referer: window.location.href || '',
+                                body: '',
+                                error: String((err && err.message) || err || 'Network error')
+                            }));
                         });
-                    })
-                    .catch(function(err) {
-                        if (timer) clearTimeout(timer);
-                        window.__cgmFetchResults[cfg.reqId] = JSON.stringify({
-                            done: true,
-                            ok: false,
-                            status: 0,
-                            url: '',
-                            redirected: false,
-                            referer: window.location.href || '',
-                            body: '',
-                            error: String((err && err.message) || err || 'Network error')
-                        });
-                    });
+                } catch (syncErr) {
+                    deliver(JSON.stringify({
+                        done: true,
+                        ok: false,
+                        status: 0,
+                        url: '',
+                        redirected: false,
+                        referer: window.location.href || '',
+                        body: '',
+                        error: String((syncErr && syncErr.message) || syncErr || 'Fetch setup error')
+                    }));
+                }
             })();
         """.trimIndent()
     }
@@ -182,8 +208,20 @@ object PortalScripts {
         return """
             (function() {
                 var store = window.__cgmFetchResults;
-                if (!store || !store[$idJson]) return null;
+                if (!store || !($idJson in store)) {
+                    return JSON.stringify({
+                        done: true,
+                        ok: false,
+                        status: 0,
+                        url: '',
+                        redirected: false,
+                        referer: window.location.href || '',
+                        body: '',
+                        error: 'Page navigated during request.'
+                    });
+                }
                 var val = store[$idJson];
+                if (val === "__PENDING__") return null;
                 delete store[$idJson];
                 return val;
             })();

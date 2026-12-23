@@ -14,12 +14,12 @@ import java.net.HttpCookie
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.InetSocketAddress
-import java.net.Socket
+import java.net.Proxy
 import java.net.URL
 import java.net.URLEncoder
 import java.util.Locale
-import javax.net.ssl.HttpsURLConnection
-import javax.net.ssl.SSLSocketFactory
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 data class UnassignedDevicesResult(
     val ok: Boolean,
@@ -66,15 +66,20 @@ object CgmPortalClient {
     const val VEHICLE_GET_DEVICE_LIST_URL = "https://vtmscgm.gujarat.gov.in/VehicleMaster/GetDeviceIdList"
     const val VEHICLE_ADD_URL = "https://vtmscgm.gujarat.gov.in/VehicleMaster/AddData"
 
+    private const val EXPIRED_COOKIE_SENTINEL = "__CGM_EXPIRED__"
     private val sessionLock = Any()
     private val inMemorySessionCookies = LinkedHashMap<String, String>()
+    private var sessionEpoch: Long = 0L
 
-    @Volatile
     private var cachedDepotMap: Map<String, Pair<String, String>> = emptyMap()
-    @Volatile
     private var cachedAccountModels: Map<String, String> = emptyMap()
-    @Volatile
     private var cachedAccountUser: String = ""
+
+    private fun JSONObject.optNonNullString(key: String): String =
+        if (isNull(key)) "" else optString(key, "").trim()
+
+    private fun JSONObject.optNonNullValueString(key: String): String =
+        if (isNull(key)) "" else opt(key)?.toString()?.trim().orEmpty()
 
     private val fallbackKnownDepots: Map<String, Pair<String, String>> by lazy {
         buildLookupMap(
@@ -102,6 +107,7 @@ object CgmPortalClient {
 
     fun clearSessionCaches() {
         synchronized(sessionLock) {
+            sessionEpoch += 1L
             cachedDepotMap = emptyMap()
             cachedAccountModels = emptyMap()
             cachedAccountUser = ""
@@ -110,11 +116,13 @@ object CgmPortalClient {
     }
 
     fun cacheAccountModels(models: Map<String, String>, accountUser: String = "") {
-        if (models.isNotEmpty()) {
-            cachedAccountModels = LinkedHashMap(models)
-        }
-        if (accountUser.isNotBlank()) {
-            cachedAccountUser = accountUser.trim()
+        synchronized(sessionLock) {
+            if (models.isNotEmpty()) {
+                cachedAccountModels = LinkedHashMap(models)
+            }
+            if (accountUser.isNotBlank()) {
+                cachedAccountUser = accountUser.trim()
+            }
         }
     }
 
@@ -123,8 +131,8 @@ object CgmPortalClient {
         val map = LinkedHashMap<String, String>(arr.length())
         for (i in 0 until arr.length()) {
             val obj = arr.optJSONObject(i) ?: continue
-            val t = obj.optString("Text", "").trim()
-            val v = obj.opt("Value")?.toString()?.trim().orEmpty()
+            val t = obj.optNonNullString("Text")
+            val v = obj.optNonNullValueString("Value")
             if (t.isNotEmpty() && v.isNotEmpty()) {
                 map[v] = t
             }
@@ -135,24 +143,25 @@ object CgmPortalClient {
         return map
     }
 
-    fun getCachedAccountModelsOrNull(): Pair<Map<String, String>, String>? {
-        val m = cachedAccountModels
-        return if (m.isNotEmpty()) m to cachedAccountUser else null
+    fun getCachedAccountModelsOrNull(): Pair<Map<String, String>, String>? = synchronized(sessionLock) {
+        if (cachedAccountModels.isNotEmpty()) LinkedHashMap(cachedAccountModels) to cachedAccountUser else null
     }
 
     private fun safeGetCookie(url: String): String =
         runCatching { CookieManager.getInstance().getCookie(url).orEmpty() }.getOrDefault("")
 
-    private fun buildCookieHeader(urlStr: String): String {
+    private fun buildCookieHeaderLocked(urlStr: String): String {
         val merged = LinkedHashMap<String, String>()
         // Overlay persisted WebView CookieManager cookies first (BASE_URL, then target URL).
         mergeCookieString(merged, safeGetCookie(BASE_URL))
         if (urlStr != BASE_URL) {
             mergeCookieString(merged, safeGetCookie(urlStr))
         }
-        // Fill any rotated cookies captured from recent HTTP Set-Cookie headers if CookieManager hasn't flushed yet.
+        // Rotated or explicitly expired Set-Cookie headers override stale async CookieManager reads.
         for ((name, pair) in inMemorySessionCookies) {
-            if (!merged.containsKey(name)) {
+            if (pair == EXPIRED_COOKIE_SENTINEL) {
+                merged.remove(name)
+            } else {
                 merged[name] = pair
             }
         }
@@ -173,59 +182,71 @@ object CgmPortalClient {
         }
     }
 
-    private fun recordSetCookieHeaders(urlStr: String, headers: Map<String?, List<String>>) {
-        val cm = runCatching { CookieManager.getInstance() }.getOrNull()
+    private fun recordSetCookieHeaders(urlStr: String, headers: Map<String?, List<String>>, expectedEpoch: Long) {
         val setCookies = headers.entries
             .filter { it.key?.equals("Set-Cookie", ignoreCase = true) == true }
             .flatMap { it.value.orEmpty() }
         if (setCookies.isEmpty()) return
 
-        for (sc in setCookies) {
-            val segments = sc.split(';')
-            val parsedCookie = runCatching { HttpCookie.parse(sc).firstOrNull() }.getOrNull()
-            if (parsedCookie != null) {
+        synchronized(sessionLock) {
+            if (sessionEpoch != expectedEpoch) return
+            for (sc in setCookies) {
+                val parsedCookie = runCatching { HttpCookie.parse(sc).firstOrNull() }.getOrNull() ?: continue
                 val name = parsedCookie.name.trim()
                 val value = parsedCookie.value.orEmpty().trim()
                 val expired = value.isEmpty() || parsedCookie.maxAge == 0L || parsedCookie.hasExpired()
+                if (name.isEmpty()) continue
                 if (expired) {
-                    inMemorySessionCookies.remove(name)
-                } else if (name.isNotEmpty()) {
+                    inMemorySessionCookies[name] = EXPIRED_COOKIE_SENTINEL
+                } else {
                     inMemorySessionCookies[name] = "$name=$value"
                 }
             }
+        }
+
+        val cm = runCatching { CookieManager.getInstance() }.getOrNull() ?: return
+        val latch = CountDownLatch(setCookies.size)
+        for (sc in setCookies) {
+            val segments = sc.split(';')
             val isRootPath = segments.drop(1).none {
                 it.trim().startsWith("path=", ignoreCase = true) &&
                     it.trim().substringAfter('=').trim() != "/"
             }
-            runCatching {
-                cm?.setCookie(urlStr, sc)
+            val accepted = runCatching {
+                cm.setCookie(urlStr, sc) { latch.countDown() }
                 if (isRootPath && urlStr != BASE_URL) {
-                    cm?.setCookie(BASE_URL, sc)
+                    cm.setCookie(BASE_URL, sc, null)
                 }
-            }
+                true
+            }.getOrDefault(false)
+            if (!accepted) latch.countDown()
         }
-        runCatching { cm?.flush() }
+        runCatching { latch.await(150L, TimeUnit.MILLISECONDS) }
+        runCatching { cm.flush() }
     }
 
-    internal fun cookieNamesForDiagnostics(urlStr: String): String {
+    internal fun cookieNamesForDiagnostics(urlStr: String): String = synchronized(sessionLock) {
         val merged = LinkedHashMap<String, String>()
         mergeCookieString(merged, safeGetCookie(BASE_URL))
         if (urlStr != BASE_URL) {
             mergeCookieString(merged, safeGetCookie(urlStr))
         }
         for ((name, pair) in inMemorySessionCookies) {
-            if (!merged.containsKey(name)) merged[name] = pair
+            if (pair == EXPIRED_COOKIE_SENTINEL) merged.remove(name) else merged[name] = pair
         }
-        return if (merged.isEmpty()) "none" else merged.keys.joinToString(",")
+        if (merged.isEmpty()) "none" else merged.keys.joinToString(",")
     }
 
     internal fun isLoginRedirectUrl(urlStr: String): Boolean {
         val loc = urlStr.trim().lowercase(Locale.US)
-        val pathOnly = loc.substringBefore('?').substringBefore('#')
+        if (loc.isEmpty()) return false
+        val pathOnly = if (loc.startsWith("http://") || loc.startsWith("https://")) {
+            runCatching { URL(loc).path.lowercase(Locale.US) }.getOrDefault(loc.substringBefore('?').substringBefore('#'))
+        } else {
+            loc.substringBefore('?').substringBefore('#')
+        }
         return pathOnly.isEmpty() ||
             pathOnly == "/" ||
-            pathOnly == "https://vtmscgm.gujarat.gov.in" ||
-            pathOnly == "https://vtmscgm.gujarat.gov.in/" ||
             pathOnly.contains("/login") ||
             pathOnly.contains("/account/log") ||
             pathOnly.contains("default.aspx")
@@ -247,8 +268,8 @@ object CgmPortalClient {
             val map = LinkedHashMap<String, String>(arr.length())
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
-                val text = obj.optString("Text", "").trim()
-                val valStr = obj.opt("Value")?.toString()?.trim().orEmpty()
+                val text = obj.optNonNullString("Text")
+                val valStr = obj.optNonNullValueString("Value")
                 if (text.isNotEmpty() && valStr.isNotEmpty()) {
                     map[text] = valStr
                 }
@@ -262,7 +283,7 @@ object CgmPortalClient {
     internal fun parseDepotMapFromResponse(body: String): DepotMapResult {
         val parsed = extractDepotMapFromHtml(body)
         return if (parsed.isNotEmpty()) {
-            cachedDepotMap = parsed
+            synchronized(sessionLock) { cachedDepotMap = parsed }
             DepotMapResult(ok = true, depotMap = parsed)
         } else {
             DepotMapResult(ok = true, depotMap = fallbackKnownDepots)
@@ -271,16 +292,17 @@ object CgmPortalClient {
 
     fun defaultKnownDepots(): Map<String, Pair<String, String>> = fallbackKnownDepots
 
-    fun getCachedDepotMapOrNull(): Map<String, Pair<String, String>>? =
+    fun getCachedDepotMapOrNull(): Map<String, Pair<String, String>>? = synchronized(sessionLock) {
         cachedDepotMap.takeIf { it.isNotEmpty() }
+    }
 
     internal fun cacheDepotJsonArray(jsonStr: String): Map<String, Pair<String, String>> {
         val arr = runCatching { JSONArray(jsonStr) }.getOrNull() ?: return emptyMap()
         val pairs = mutableListOf<Pair<String, String>>()
         for (i in 0 until arr.length()) {
             val obj = arr.optJSONObject(i) ?: continue
-            val t = obj.optString("Text", "").trim()
-            val v = obj.opt("Value")?.toString()?.trim().orEmpty()
+            val t = obj.optNonNullString("Text")
+            val v = obj.optNonNullValueString("Value")
             if (t.isNotEmpty() && v.isNotEmpty()) {
                 pairs.add(v to t)
             }
@@ -288,7 +310,9 @@ object CgmPortalClient {
         return if (pairs.isEmpty()) {
             emptyMap()
         } else {
-            buildLookupMap(pairs).also { cachedDepotMap = it }
+            buildLookupMap(pairs).also { map ->
+                synchronized(sessionLock) { cachedDepotMap = map }
+            }
         }
     }
 
@@ -363,8 +387,7 @@ object CgmPortalClient {
     }
 
     fun ensureDepotMap(userAgent: String): DepotMapResult {
-        val existing = cachedDepotMap
-        if (existing.isNotEmpty()) {
+        getCachedDepotMapOrNull()?.let { existing ->
             return DepotMapResult(ok = true, depotMap = existing)
         }
 
@@ -683,30 +706,37 @@ object CgmPortalClient {
         elementId: String,
         windowSize: Int
     ): List<Pair<String, String>> {
-        val markerIdx = html.indexOf("\"#$elementId\"").takeIf { it >= 0 }
+        val widgetRegex = Regex(
+            """["']\\?#$elementId["']\s*\)\s*\.kendoDropDownList\s*\(""",
+            RegexOption.IGNORE_CASE
+        )
+        val match = widgetRegex.find(html)
+        val markerIdx = match?.range?.first
+            ?: html.indexOf("\"#$elementId\"").takeIf { it >= 0 }
             ?: html.indexOf("'#$elementId'").takeIf { it >= 0 }
             ?: html.indexOf("\\#$elementId").takeIf { it >= 0 }
-            ?: html.indexOf(elementId).takeIf { it >= 0 }
             ?: return emptyList()
 
         val sliceEnd = minOf(html.length, markerIdx + windowSize)
         val block = html.substring(markerIdx, sliceEnd)
 
         val pairs = mutableListOf<Pair<String, String>>()
-        // Try parsing Kendo dataSource JSON array directly
-        val dsKeyIdx = block.indexOf("\"dataSource\":")
-        if (dsKeyIdx >= 0) {
-            val arrStart = block.indexOf('[', dsKeyIdx)
+        var dsSlice = ""
+        // Try parsing Kendo dataSource JSON array directly (handle escaped quotes too)
+        val dsKeyMatch = Regex("""\\?["']dataSource\\?["']\s*:\s*\[""").find(block)
+        if (dsKeyMatch != null) {
+            val arrStart = block.indexOf('[', dsKeyMatch.range.first)
             if (arrStart >= 0) {
                 val arrEnd = findMatchingBracket(block, arrStart)
                 if (arrEnd > arrStart) {
                     val arrText = block.substring(arrStart, arrEnd + 1)
+                    dsSlice = arrText
                     runCatching {
                         val arr = JSONArray(arrText)
                         for (i in 0 until arr.length()) {
                             val obj = arr.optJSONObject(i) ?: continue
-                            val t = obj.optString("Text", "").trim()
-                            val v = obj.opt("Value")?.toString()?.trim().orEmpty()
+                            val t = obj.optNonNullString("Text")
+                            val v = obj.optNonNullValueString("Value")
                             if (t.isNotEmpty() && v.isNotEmpty()) {
                                 pairs.add(v to t)
                             }
@@ -716,9 +746,9 @@ object CgmPortalClient {
             }
         }
 
-        // Fallback regex if JSON was embedded inside an escaped Razor/Kendo script template (either key order)
-        if (pairs.isEmpty()) {
-            val unescaped = block
+        // Fallback regex strictly bounded to this widget's dataSource slice (never leaks into sibling dropdowns)
+        if (pairs.isEmpty() && dsSlice.isNotEmpty()) {
+            val unescaped = dsSlice
                 .replace("\\u0022", "\"")
                 .replace("\\u0027", "'")
                 .replace("\\\"", "\"")
@@ -726,7 +756,7 @@ object CgmPortalClient {
             textFirst.findAll(unescaped).forEach { m ->
                 val t = m.groupValues[1].trim()
                 val v = m.groupValues[2].trim()
-                if (t.isNotEmpty() && v.isNotEmpty()) {
+                if (t.isNotEmpty() && v.isNotEmpty() && !t.equals("null", true) && !v.equals("null", true)) {
                     pairs.add(v to t)
                 }
             }
@@ -735,7 +765,7 @@ object CgmPortalClient {
                 valueFirst.findAll(unescaped).forEach { m ->
                     val v = m.groupValues[1].trim()
                     val t = m.groupValues[2].trim()
-                    if (t.isNotEmpty() && v.isNotEmpty()) {
+                    if (t.isNotEmpty() && v.isNotEmpty() && !t.equals("null", true) && !v.equals("null", true)) {
                         pairs.add(v to t)
                     }
                 }
@@ -836,68 +866,30 @@ object CgmPortalClient {
             // Do not misclassify HTTP 4xx/5xx HTML error pages as session expiry.
             return false
         }
-        // Authenticated portal views (e.g., Dashboard / DeviceMaster / VehicleMaster) may include
-        // hidden change-password modals or script comments; never treat them as login pages.
-        val hasAuthenticatedMarker = body.contains("DeviceMaster/ViewDeviceList", ignoreCase = true) ||
-            body.contains("VehicleMaster/ViewVehicleMasterList", ignoreCase = true) ||
-            body.contains("kendoDropDownList", ignoreCase = true) ||
-            body.contains("id=\"DepotId\"", ignoreCase = true) ||
-            body.contains("id=\"BusTypeID\"", ignoreCase = true) ||
-            body.contains("LogOff", ignoreCase = true) ||
-            body.contains("Logout", ignoreCase = true)
-        if (hasAuthenticatedMarker) return false
+        // Check explicit login markers first so a ReturnUrl query parameter on a login page never spoofs auth.
         val hasLoginMarker = body.contains("txtCaptcha", ignoreCase = true) ||
             body.contains("CaptchaInputText", ignoreCase = true) ||
             body.contains("CaptchaCode", ignoreCase = true) ||
             body.contains("btnlogin", ignoreCase = true)
         if (hasLoginMarker) return true
+        // Authenticated portal views may include hidden change-password modals or script comments.
+        val hasAuthenticatedMarker = body.contains("href=\"/DeviceMaster/ViewDeviceList\"", ignoreCase = true) ||
+            body.contains("href=\"/VehicleMaster/ViewVehicleMasterList\"", ignoreCase = true) ||
+            body.contains("href='/DeviceMaster/ViewDeviceList'", ignoreCase = true) ||
+            body.contains("href='/VehicleMaster/ViewVehicleMasterList'", ignoreCase = true) ||
+            body.contains("kendoDropDownList", ignoreCase = true) ||
+            body.contains("id=\"DepotId\"", ignoreCase = true) ||
+            body.contains("id=\"BusTypeID\"", ignoreCase = true) ||
+            body.contains("/Home/LogOff", ignoreCase = true) ||
+            body.contains("/Account/LogOff", ignoreCase = true) ||
+            body.contains("/Login/LogOut", ignoreCase = true)
+        if (hasAuthenticatedMarker) return false
         if (ajax && body.trimStart().startsWith("<")) {
             return body.contains("type=\"password\"", ignoreCase = true) ||
                 body.contains("type='password'", ignoreCase = true) ||
                 body.contains("session expired", ignoreCase = true)
         }
         return false
-    }
-
-    private val ipv4SslSocketFactory: SSLSocketFactory by lazy {
-        val delegate = HttpsURLConnection.getDefaultSSLSocketFactory()
-        object : SSLSocketFactory() {
-            override fun getDefaultCipherSuites(): Array<String> = delegate.defaultCipherSuites
-            override fun getSupportedCipherSuites(): Array<String> = delegate.supportedCipherSuites
-
-            override fun createSocket(s: Socket?, host: String?, port: Int, autoClose: Boolean): Socket =
-                delegate.createSocket(s, host, port, autoClose)
-
-            override fun createSocket(host: String, port: Int): Socket {
-                val raw = Socket()
-                return try {
-                    raw.soTimeout = 15_000
-                    raw.connect(InetSocketAddress(Ipv4TunnelProxy.resolvePreferIpv4(host), port), 8000)
-                    delegate.createSocket(raw, host, port, true)
-                } catch (t: Throwable) {
-                    runCatching { raw.close() }
-                    throw t
-                }
-            }
-
-            override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket {
-                val raw = Socket()
-                return try {
-                    raw.soTimeout = 15_000
-                    raw.bind(InetSocketAddress(localHost, localPort))
-                    raw.connect(InetSocketAddress(Ipv4TunnelProxy.resolvePreferIpv4(host), port), 8000)
-                    delegate.createSocket(raw, host, port, true)
-                } catch (t: Throwable) {
-                    runCatching { raw.close() }
-                    throw t
-                }
-            }
-
-            override fun createSocket(host: InetAddress, port: Int): Socket = delegate.createSocket(host, port)
-
-            override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket =
-                delegate.createSocket(address, port, localAddress, localPort)
-        }
     }
 
     internal fun isAllowedPortalUrl(urlStr: String): Boolean = runCatching {
@@ -908,6 +900,17 @@ object CgmPortalClient {
             (u.port == -1 || u.port == 443)
     }.getOrDefault(false)
 
+    private fun openPortalConnection(urlStr: String): HttpURLConnection {
+        val parsed = URL(urlStr)
+        val proxyPort = runCatching { Ipv4TunnelProxy.ensureStarted() }.getOrDefault(-1)
+        val conn = if (proxyPort > 0) {
+            parsed.openConnection(Proxy(Proxy.Type.HTTP, InetSocketAddress(InetAddress.getLoopbackAddress(), proxyPort)))
+        } else {
+            parsed.openConnection()
+        }
+        return conn as HttpURLConnection
+    }
+
     private fun httpRequest(
         urlStr: String,
         method: String,
@@ -916,21 +919,20 @@ object CgmPortalClient {
         body: String?,
         ajax: Boolean,
         readTimeoutOverrideMs: Int = 15_000
-    ): HttpRes = synchronized(sessionLock) {
+    ): HttpRes {
         require(isAllowedPortalUrl(urlStr)) { "Blocked non-portal URL: $urlStr" }
-        val cookie = buildCookieHeader(urlStr)
+        val (cookie, reqEpoch) = synchronized(sessionLock) {
+            buildCookieHeaderLocked(urlStr) to sessionEpoch
+        }
         if (cookie.isBlank() && urlStr != BASE_URL) {
-            return@synchronized HttpRes(
+            return HttpRes(
                 code = 0,
                 body = "",
                 sessionExpired = true,
                 reason = "Not logged in (no portal cookie)"
             )
         }
-        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-            if (this is HttpsURLConnection) {
-                sslSocketFactory = ipv4SslSocketFactory
-            }
+        val conn = openPortalConnection(urlStr).apply {
             requestMethod = method
             instanceFollowRedirects = false
             connectTimeout = 8000
@@ -964,7 +966,7 @@ object CgmPortalClient {
             }
             val code = conn.responseCode
             val location = conn.getHeaderField("Location").orEmpty()
-            recordSetCookieHeaders(urlStr, conn.headerFields)
+            recordSetCookieHeaders(urlStr, conn.headerFields, reqEpoch)
 
             if (code in 300..399 || code == 401) {
                 val expired = classifySessionExpired(code, location, "", ajax)
@@ -974,7 +976,7 @@ object CgmPortalClient {
                 } else {
                     "HTTP $code (cookies: $cookiesMeta)"
                 }
-                return@synchronized HttpRes(code, "", sessionExpired = expired, location = location, reason = detail)
+                return HttpRes(code, "", sessionExpired = expired, location = location, reason = detail)
             }
 
             val stream = if (code >= 400) conn.errorStream else conn.inputStream
@@ -992,7 +994,7 @@ object CgmPortalClient {
             } else {
                 ""
             }
-            return@synchronized HttpRes(code, text, sessionExpired = expired, location = location, reason = reason)
+            return HttpRes(code, text, sessionExpired = expired, location = location, reason = reason)
         } finally {
             conn.disconnect()
         }

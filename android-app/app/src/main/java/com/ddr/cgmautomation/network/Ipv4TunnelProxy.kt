@@ -26,8 +26,8 @@ import java.util.concurrent.atomic.AtomicInteger
  * Strictly allows only CONNECT tunnels to port 443 on public IP addresses (TLS stays end-to-end).
  */
 object Ipv4TunnelProxy {
-    // Max 20 concurrent client+upstream pairs so relayExecutor (48 threads) never starves reverseFuture.
-    private const val MAX_ACTIVE_SOCKETS = 40
+    // Max 20 concurrent client+upstream tunnels so relayExecutor (48 threads) never starves reverseFuture.
+    private const val MAX_ACTIVE_TUNNELS = 20
 
     @Volatile
     private var serverSocket: ServerSocket? = null
@@ -40,6 +40,7 @@ object Ipv4TunnelProxy {
 
     private val lock = Any()
     private val activeSockets = ConcurrentHashMap.newKeySet<Socket>()
+    private val activeTunnels = AtomicInteger(0)
     private val threadSeq = AtomicInteger(1)
 
     private fun daemonFactory(prefix: String): ThreadFactory = ThreadFactory { r ->
@@ -159,21 +160,46 @@ object Ipv4TunnelProxy {
         return true
     }
 
+    private fun tryAcquireTunnelSlot(): Boolean {
+        while (true) {
+            val cur = activeTunnels.get()
+            if (cur >= MAX_ACTIVE_TUNNELS) return false
+            if (activeTunnels.compareAndSet(cur, cur + 1)) return true
+        }
+    }
+
     private fun acceptLoop(ss: ServerSocket) {
-        while (!ss.isClosed) {
-            val client = runCatching { ss.accept() }.getOrNull() ?: break
-            if (activeSockets.size >= MAX_ACTIVE_SOCKETS) {
-                runCatching { client.close() }
-                continue
+        try {
+            while (!ss.isClosed) {
+                val client = try {
+                    ss.accept()
+                } catch (_: Throwable) {
+                    if (ss.isClosed) break
+                    runCatching { Thread.sleep(25L) }
+                    continue
+                }
+                if (!tryAcquireTunnelSlot()) {
+                    runCatching { client.close() }
+                    continue
+                }
+                activeSockets.add(client)
+                val accepted = runCatching {
+                    relayExecutor.execute { handleClient(client) }
+                }
+                if (accepted.isFailure) {
+                    activeSockets.remove(client)
+                    activeTunnels.decrementAndGet()
+                    runCatching { client.close() }
+                }
             }
-            activeSockets.add(client)
-            val accepted = runCatching {
-                relayExecutor.execute { handleClient(client) }
+        } finally {
+            synchronized(lock) {
+                if (serverSocket === ss) {
+                    serverSocket = null
+                    boundPort = -1
+                }
             }
-            if (accepted.isFailure) {
-                activeSockets.remove(client)
-                runCatching { client.close() }
-            }
+            runCatching { ss.close() }
         }
     }
 
@@ -221,6 +247,7 @@ object Ipv4TunnelProxy {
                 runCatching { it.close() }
             }
             activeSockets.remove(client)
+            activeTunnels.decrementAndGet()
             runCatching { client.close() }
         }
     }
@@ -278,8 +305,11 @@ object Ipv4TunnelProxy {
         try {
             pipe(upIn, clientOut)
             runCatching { if (!client.isClosed) client.shutdownOutput() }
+        } catch (_: Throwable) {
+            runCatching { up.close() }
+            runCatching { client.close() }
         } finally {
-            runCatching { reverseFuture.get(1500L, TimeUnit.MILLISECONDS) }
+            runCatching { reverseFuture.get(250L, TimeUnit.MILLISECONDS) }
             runCatching { up.close() }
             runCatching { client.close() }
             reverseFuture.cancel(true)
@@ -288,16 +318,12 @@ object Ipv4TunnelProxy {
 
     private fun pipe(src: InputStream, dst: OutputStream) {
         val buf = ByteArray(16_384)
-        try {
-            while (true) {
-                val n = src.read(buf)
-                if (n <= 0) break
-                dst.write(buf, 0, n)
-                dst.flush()
-            }
-        } catch (_: Throwable) {
-        } finally {
-            runCatching { dst.flush() }
+        while (true) {
+            val n = src.read(buf)
+            if (n <= 0) break
+            dst.write(buf, 0, n)
+            dst.flush()
         }
+        runCatching { dst.flush() }
     }
 }

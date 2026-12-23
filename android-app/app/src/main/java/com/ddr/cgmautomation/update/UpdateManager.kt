@@ -14,6 +14,7 @@ import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.zip.ZipFile
 
 data class UpdateInfo(
     val status: Status,
@@ -47,6 +48,9 @@ object UpdateManager {
         "objects.githubusercontent.com",
         "release-assets.githubusercontent.com"
     )
+
+    private fun JSONObject.optNonNullString(key: String): String =
+        if (isNull(key)) "" else optString(key, "").trim()
 
     fun compareVersions(a: String, b: String): Int {
         val partsA = a.trim().trimStart('v', 'V').split(".").map { it.filter(Char::isDigit).toIntOrNull() ?: 0 }
@@ -129,20 +133,20 @@ object UpdateManager {
                 sb.toString()
             }
             val json = JSONObject(body)
-            val rawTag = json.optString("tag_name", "").trim()
+            val rawTag = json.optNonNullString("tag_name")
             val tag = if (VERSION_TAG_REGEX.matches(rawTag)) rawTag.trimStart('v', 'V') else ""
-            val notes = json.optString("body", "").take(1000)
+            val notes = json.optNonNullString("body").take(1000)
             val assets = json.optJSONArray("assets")
             var apkUrl = ""
             if (assets != null) {
                 for (i in 0 until assets.length()) {
                     val asset = assets.optJSONObject(i) ?: continue
-                    if (asset.optString("name").endsWith(".apk", ignoreCase = true)) {
+                    if (asset.optNonNullString("name").endsWith(".apk", ignoreCase = true)) {
                         val candidate = if (githubToken.isNotBlank()) {
-                            asset.optString("url")
+                            asset.optNonNullString("url")
                         } else {
-                            asset.optString("browser_download_url")
-                        }.trim()
+                            asset.optNonNullString("browser_download_url")
+                        }
                         if (isTrustedDownloadUrl(candidate)) {
                             apkUrl = candidate
                             break
@@ -250,7 +254,10 @@ object UpdateManager {
                             }
                         }
                     }
-                    if (totalBytes < MIN_APK_BYTES || !hasZipMagicHeader(partFile)) {
+                    if (contentLength > 0L && totalBytes != contentLength) {
+                        throw IllegalStateException("Incomplete APK download ($totalBytes/$contentLength bytes). Please retry.")
+                    }
+                    if (totalBytes < MIN_APK_BYTES || !hasZipMagicHeader(partFile) || !hasAndroidManifestInApk(partFile)) {
                         throw IllegalStateException("Downloaded file is not a valid APK package.")
                     }
                     if (outFile.exists() && !outFile.delete()) {
@@ -275,6 +282,10 @@ object UpdateManager {
             downloadInProgress.set(false)
         }
     }
+
+    internal fun hasAndroidManifestInApk(file: File): Boolean = runCatching {
+        ZipFile(file).use { zip -> zip.getEntry("AndroidManifest.xml") != null }
+    }.getOrDefault(false)
 
     internal fun hasZipMagicHeader(file: File): Boolean = runCatching {
         if (!file.exists() || file.length() < 4L) return@runCatching false

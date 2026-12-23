@@ -40,6 +40,7 @@ import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 internal class LiveScanAccumulator {
     var lockedImei: String = ""
@@ -53,6 +54,7 @@ internal class LiveScanAccumulator {
     private var ocrImeiHits = 0
     private var ocrIccidHits = 0
 
+    @Synchronized
     fun recordBarcodeTexts(values: List<String>): Boolean {
         if (values.isEmpty()) return false
         val combined = buildList {
@@ -78,6 +80,7 @@ internal class LiveScanAccumulator {
     }
 
     // Require 2 matching OCR reads before locking an OCR-only ID so blurry frames cannot auto-submit bad digits.
+    @Synchronized
     fun recordOcrTexts(values: List<String>): Boolean {
         if (values.isEmpty()) return false
         val parsed = TraxSmartParser.extractImeiAndIccid(values)
@@ -111,10 +114,16 @@ internal class LiveScanAccumulator {
         return changed
     }
 
+    @Synchronized
     fun isComplete(): Boolean = lockedImei.isNotEmpty() && lockedIccid.isNotEmpty()
 
+    @Synchronized
     fun hasAny(): Boolean = lockedImei.isNotEmpty() || lockedIccid.isNotEmpty()
 
+    @Synchronized
+    fun pendingOcrHint(): Boolean = pendingOcrImei.isNotEmpty() || pendingOcrIccid.isNotEmpty()
+
+    @Synchronized
     fun snapshot(): ScannedDeviceIds = ScannedDeviceIds(imei = lockedImei, iccid = lockedIccid)
 }
 
@@ -124,6 +133,7 @@ class QrScannerActivity : AppCompatActivity() {
     private val accumulator = LiveScanAccumulator()
     private val frameBusy = AtomicBoolean(false)
     private val finished = AtomicBoolean(false)
+    private val inFlightFrames = AtomicInteger(0)
     private val analysisExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "trax-live-scan").apply { isDaemon = true }
     }
@@ -140,8 +150,8 @@ class QrScannerActivity : AppCompatActivity() {
     companion object {
         const val EXTRA_IMEI = "extra_imei"
         const val EXTRA_ICCID = "extra_iccid"
-        private const val OCR_START_DELAY_MS = 1_200L
-        private const val OCR_INTERVAL_MS = 900L
+        private const val OCR_START_DELAY_MS = 600L
+        private const val OCR_INTERVAL_MS = 650L
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -188,18 +198,22 @@ class QrScannerActivity : AppCompatActivity() {
         binding.btnScanTorch.setOnClickListener {
             val cam = activeCamera ?: return@setOnClickListener
             if (!cam.cameraInfo.hasFlashUnit()) return@setOnClickListener
-            torchEnabled = !torchEnabled
-            cam.cameraControl.enableTorch(torchEnabled)
-            binding.btnScanTorch.text = if (torchEnabled) "Flash Off" else "Flash"
+            val next = !torchEnabled
+            runCatching { cam.cameraControl.enableTorch(next) }.onSuccess {
+                torchEnabled = next
+                binding.btnScanTorch.text = if (torchEnabled) "Flash Off" else "Flash"
+            }
         }
 
         binding.btnScanZoom.setOnClickListener {
             val cam = activeCamera ?: return@setOnClickListener
             val state = cam.cameraInfo.zoomState.value ?: return@setOnClickListener
-            zoomed2x = !zoomed2x
-            val target = if (zoomed2x) 2.0f.coerceIn(state.minZoomRatio, state.maxZoomRatio) else state.minZoomRatio
-            cam.cameraControl.setZoomRatio(target)
-            binding.btnScanZoom.text = if (zoomed2x) "Zoom 1x" else "Zoom 2x"
+            val next = !zoomed2x
+            val target = if (next) 2.0f.coerceIn(state.minZoomRatio, state.maxZoomRatio) else state.minZoomRatio
+            runCatching { cam.cameraControl.setZoomRatio(target) }.onSuccess {
+                zoomed2x = next
+                binding.btnScanZoom.text = if (zoomed2x) "Zoom 1x" else "Zoom 2x"
+            }
         }
 
         binding.btnUseScanned.setOnClickListener {
@@ -269,86 +283,108 @@ class QrScannerActivity : AppCompatActivity() {
         }, ContextCompat.getMainExecutor(this))
     }
 
+    private fun finishFrame(imageProxy: ImageProxy) {
+        frameBusy.set(false)
+        runCatching { imageProxy.close() }
+        if (inFlightFrames.decrementAndGet() <= 0 && finished.get()) {
+            closeClientsIfIdle()
+        }
+    }
+
+    private fun closeClientsIfIdle() {
+        if (inFlightFrames.get() > 0) return
+        val bs = barcodeScanner
+        val tr = textRecognizer
+        barcodeScanner = null
+        textRecognizer = null
+        runCatching { bs?.close() }
+        runCatching { tr?.close() }
+    }
+
     @OptIn(ExperimentalGetImage::class)
     private fun analyzeFrame(imageProxy: ImageProxy) {
         if (finished.get() || !frameBusy.compareAndSet(false, true)) {
-            imageProxy.close()
+            runCatching { imageProxy.close() }
             return
         }
-        val mediaImage = imageProxy.image
-        val scanner = barcodeScanner
-        if (mediaImage == null || scanner == null) {
-            frameBusy.set(false)
-            imageProxy.close()
-            return
-        }
-        val image = InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
-        val nowMs = SystemClock.elapsedRealtime()
-        val shouldRunOcr = !accumulator.isComplete() &&
-            (nowMs - openedAtMs) >= OCR_START_DELAY_MS &&
-            (nowMs - lastOcrAtMs) >= OCR_INTERVAL_MS
+        inFlightFrames.incrementAndGet()
+        try {
+            val mediaImage = imageProxy.image
+            val scanner = barcodeScanner
+            if (mediaImage == null || scanner == null) {
+                finishFrame(imageProxy)
+                return
+            }
+            val image = InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
+            val nowMs = SystemClock.elapsedRealtime()
+            val shouldRunOcr = !accumulator.isComplete() &&
+                (nowMs - openedAtMs) >= OCR_START_DELAY_MS &&
+                (nowMs - lastOcrAtMs) >= OCR_INTERVAL_MS
 
-        scanner.process(image)
-            .addOnSuccessListener { barcodes ->
-                val rawValues = barcodes.mapNotNull { it.rawValue?.takeIf(String::isNotBlank) }
-                if (rawValues.isNotEmpty()) {
-                    val changed = accumulator.recordBarcodeTexts(rawValues)
-                    if (changed) {
-                        runOnUiThread { updateStatusAndMaybeFinish() }
+            scanner.process(image)
+                .addOnSuccessListener { barcodes ->
+                    val rawValues = barcodes.mapNotNull { it.rawValue?.takeIf(String::isNotBlank) }
+                    if (rawValues.isNotEmpty()) {
+                        val changed = accumulator.recordBarcodeTexts(rawValues)
+                        if (changed) {
+                            runOnUiThread { updateStatusAndMaybeFinish() }
+                        }
+                    }
+                    if (shouldRunOcr && !finished.get() && !accumulator.isComplete()) {
+                        lastOcrAtMs = nowMs
+                        runOcrOnFrame(image, imageProxy)
+                    } else {
+                        finishFrame(imageProxy)
                     }
                 }
-                if (shouldRunOcr && !finished.get() && !accumulator.isComplete()) {
-                    lastOcrAtMs = nowMs
-                    runOcrOnFrame(image, imageProxy)
-                } else {
-                    frameBusy.set(false)
-                    imageProxy.close()
+                .addOnFailureListener {
+                    if (shouldRunOcr && !finished.get() && !accumulator.isComplete()) {
+                        lastOcrAtMs = nowMs
+                        runOcrOnFrame(image, imageProxy)
+                    } else {
+                        finishFrame(imageProxy)
+                    }
                 }
-            }
-            .addOnFailureListener {
-                if (shouldRunOcr && !finished.get() && !accumulator.isComplete()) {
-                    lastOcrAtMs = nowMs
-                    runOcrOnFrame(image, imageProxy)
-                } else {
-                    frameBusy.set(false)
-                    imageProxy.close()
-                }
-            }
+        } catch (_: Throwable) {
+            finishFrame(imageProxy)
+        }
     }
 
     private fun runOcrOnFrame(image: InputImage, imageProxy: ImageProxy) {
         val recognizer = textRecognizer
         if (recognizer == null || finished.get()) {
-            frameBusy.set(false)
-            imageProxy.close()
+            finishFrame(imageProxy)
             return
         }
-        recognizer.process(image)
-            .addOnSuccessListener { visionText ->
-                val lines = buildList {
-                    if (visionText.text.isNotBlank()) add(visionText.text)
-                    for (b in visionText.textBlocks) {
-                        if (b.text.isNotBlank()) add(b.text)
+        try {
+            recognizer.process(image)
+                .addOnSuccessListener { visionText ->
+                    val lines = buildList {
+                        if (visionText.text.isNotBlank()) add(visionText.text)
+                        for (b in visionText.textBlocks) {
+                            if (b.text.isNotBlank()) add(b.text)
+                        }
+                    }
+                    if (lines.isNotEmpty()) {
+                        val locked = accumulator.recordOcrTexts(lines)
+                        val hasPending = accumulator.pendingOcrHint()
+                        if (locked || hasPending) {
+                            runOnUiThread { updateStatusAndMaybeFinish() }
+                        }
                     }
                 }
-                if (lines.isNotEmpty()) {
-                    val locked = accumulator.recordOcrTexts(lines)
-                    val hasPending = accumulator.pendingOcrImei.isNotEmpty() || accumulator.pendingOcrIccid.isNotEmpty()
-                    if (locked || hasPending) {
-                        runOnUiThread { updateStatusAndMaybeFinish() }
-                    }
+                .addOnCompleteListener {
+                    finishFrame(imageProxy)
                 }
-            }
-            .addOnCompleteListener {
-                frameBusy.set(false)
-                imageProxy.close()
-            }
+        } catch (_: Throwable) {
+            finishFrame(imageProxy)
+        }
     }
 
     private fun updateStatusAndMaybeFinish() {
         if (finished.get() || isFinishing || isDestroyed) return
         val ids = accumulator.snapshot()
-        if (accumulator.isComplete()) {
+        if (ids.imei.isNotEmpty() && ids.iccid.isNotEmpty()) {
             binding.viewReticle.setBackgroundResource(R.drawable.bg_scan_reticle_locked)
             binding.tvScanStatus.text = "Scanned IMEI & ICCID!"
             binding.tvScanFound.text = "IMEI: ${ids.imei}  •  ICCID: ${ids.iccid}"
@@ -362,7 +398,7 @@ class QrScannerActivity : AppCompatActivity() {
             returnResultAndFinish()
             return
         }
-        if (accumulator.hasAny()) {
+        if (ids.imei.isNotEmpty() || ids.iccid.isNotEmpty()) {
             binding.viewReticle.setBackgroundResource(R.drawable.bg_scan_reticle_locked)
             binding.btnUseScanned.visibility = View.VISIBLE
             when {
@@ -377,7 +413,7 @@ class QrScannerActivity : AppCompatActivity() {
                     binding.btnUseScanned.text = "Use ICCID Only"
                 }
             }
-        } else if (accumulator.pendingOcrImei.isNotEmpty() || accumulator.pendingOcrIccid.isNotEmpty()) {
+        } else if (accumulator.pendingOcrHint()) {
             binding.tvScanStatus.text = "Hold steady to confirm label text..."
         }
     }
@@ -397,10 +433,7 @@ class QrScannerActivity : AppCompatActivity() {
         runCatching { cameraProvider?.unbindAll() }
         cameraProvider = null
         activeCamera = null
-        runCatching { barcodeScanner?.close() }
-        barcodeScanner = null
-        runCatching { textRecognizer?.close() }
-        textRecognizer = null
+        closeClientsIfIdle()
         analysisExecutor.shutdownNow()
         super.onDestroy()
     }

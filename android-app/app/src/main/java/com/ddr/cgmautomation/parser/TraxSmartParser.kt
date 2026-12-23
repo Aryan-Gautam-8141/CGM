@@ -24,7 +24,8 @@ data class VentelSimLookupResult(
     val fallbackMno: String = "",
     val fallbackProviderName: String = "",
     val fallbackProviderValue: String = "",
-    val error: String = ""
+    val error: String = "",
+    val fatalForAccount: Boolean = false
 ) {
     val displayStatus: String
         get() = listOf(status, activationStatus)
@@ -185,8 +186,10 @@ object TraxSmartParser {
         for (m in LABELED_IMEI.findAll(joined)) {
             val cleanGroup = m.groupValues[1].split(Regex("\\s+(?=[A-Za-z]{2,})")).firstOrNull().orEmpty()
             val digits = fixOcrDigits(cleanGroup)
-            if (digits.length in 7..22 && !digits.startsWith("0") && digits != bestIccid) {
-                labeledImeis.add(digits.take(15).takeIf { digits.length == 15 } ?: digits)
+            if (digits.length in 7..22 && !digits.startsWith("0") && digits != bestIccid &&
+                (bestIccid.isEmpty() || (!bestIccid.contains(digits) && !digits.startsWith("8991")))
+            ) {
+                labeledImeis.add(digits)
             }
         }
         bestImei = labeledImeis.firstOrNull { it.length == 15 && isLuhnValid(it) }

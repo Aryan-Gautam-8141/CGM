@@ -404,4 +404,81 @@ class TraxSmartVentelTest {
         assertFalse(js.contains("btnlogin"))
         assertFalse(js.contains(".click("))
     }
+
+    @Test
+    fun regressionChecksForAuditFixes() {
+        // 1. Login page containing ReturnUrl=/DeviceMaster/ViewDeviceList must STILL classify as expired
+        val loginWithReturnUrl = """<form action="/?ReturnUrl=/DeviceMaster/ViewDeviceList"><input id="txtCaptcha"/><button id="btnlogin">Login</button></form>"""
+        assertTrue(CgmPortalClient.classifySessionExpired(200, "", loginWithReturnUrl, ajax = false))
+
+        // 2. isLoginRedirectUrl handles blank, http://, :443, and authenticated routes properly
+        assertFalse(CgmPortalClient.isLoginRedirectUrl(""))
+        assertTrue(CgmPortalClient.isLoginRedirectUrl("http://vtmscgm.gujarat.gov.in/"))
+        assertTrue(CgmPortalClient.isLoginRedirectUrl("https://vtmscgm.gujarat.gov.in:443/"))
+        assertTrue(CgmPortalClient.isLoginRedirectUrl("https://vtmscgm.gujarat.gov.in/Account/Login?ReturnUrl=/Dashboard"))
+        assertFalse(CgmPortalClient.isLoginRedirectUrl("https://vtmscgm.gujarat.gov.in/Dashboard/FleetOverview"))
+
+        // 3. Dropdown parser targets kendoDropDownList initializer and does not leak sibling dropdowns
+        val htmlWithSibling = """
+            <input id="ModelId" />
+            <script>
+                jQuery("#OtherDrop").kendoDropDownList({"dataSource":[{"Text":"WRONG","Value":"999"}]});
+                jQuery("#ModelId").kendoDropDownList({"dataSource":[{"Text":"TSINDIA140-4G","Value":"129"},{"Text":"--Select--","Value":null}]});
+                jQuery("#AfterDrop").kendoDropDownList({"dataSource":[{"Text":"LEAKED","Value":"888"}]});
+            </script>
+        """.trimIndent()
+        val parsedModels = CgmPortalClient.extractModelOptionsFromHtml(htmlWithSibling)
+        assertEquals(mapOf("129" to "TSINDIA140-4G"), parsedModels)
+
+        // 4. Ventel JSON nulls must not become literal "null" or clobber fallbackRefresh / expiry
+        val existingExpiryMs = System.currentTimeMillis() + 123_456_789L
+        val refreshWithNull = """{"success":true,"data":{"access":{"token":"new.acc.sig"},"refresh":{"token":null}}}"""
+        val bundle = VentelClient.parseTokenBundle(
+            refreshWithNull,
+            fallbackRefresh = "orig.ref.sig",
+            fallbackRefreshExpiresAtMs = existingExpiryMs
+        )
+        assertNotNull(bundle)
+        assertEquals("new.acc.sig", bundle!!.accessToken)
+        assertEquals("orig.ref.sig", bundle.refreshToken)
+        assertEquals(existingExpiryMs, bundle.refreshExpiresAtMs)
+
+        val simWithNulls = """
+            {
+              "success": true,
+              "data": {
+                "sims": [{
+                  "status": "ACTIVE",
+                  "activationStatus": null,
+                  "primary": {"ICCID": "89911026066651519830", "MSISDN": "5754343400111", "MNO": "AIRTEL"},
+                  "fallback": {"ICCID": "89917310000000000002", "MSISDN": "5752172500222", "MNO": "BSNL"},
+                  "device": {"imei": null}
+                }]
+              }
+            }
+        """.trimIndent()
+        val simRes = VentelClient.parseSimLookupResponse(simWithNulls, "Account 1 (4G)", "", "")
+        assertTrue(simRes.ok)
+        assertTrue(simRes.isActive)
+        assertEquals("", simRes.imei)
+        assertEquals("", simRes.activationStatus)
+
+        // 5. Truncated ICCID labeled as IMEI must not be accepted when ICCID is known
+        val confused = TraxSmartParser.extractImeiAndIccid(
+            listOf("ICCID: 89911026066651519830F\nIMEI: 89911026066651519830")
+        )
+        assertEquals("89911026066651519830F", confused.iccid)
+        assertEquals("", confused.imei)
+
+        // 6. PortalScripts checkLoginState uses pathname; startSameOriginFetchJs includes pending sentinel & bridge
+        val checkJs = PortalScripts.checkLoginStateJs()
+        assertTrue(checkJs.contains("window.location.pathname"))
+        assertFalse(checkJs.contains("url.indexOf('/devicemaster/')"))
+        val fetchJs = PortalScripts.startSameOriginFetchJs("req-1", "/VehicleMaster/GetDeviceIdList", "GET", null, ajax = true)
+        assertTrue(fetchJs.contains("__PENDING__"))
+        assertTrue(fetchJs.contains("__cgmBridge"))
+        assertTrue(fetchJs.contains("catch (syncErr)"))
+        val readJs = PortalScripts.readAndClearFetchResultJs("req-1")
+        assertTrue(readJs.contains("Page navigated during request"))
+    }
 }
