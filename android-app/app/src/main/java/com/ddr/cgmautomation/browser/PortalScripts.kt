@@ -17,11 +17,35 @@ object PortalScripts {
             var hasPassword = !!document.querySelector('input[type="password"]');
             var hasLogin = !hasLoggedInMenu && (hasCaptchaOrLoginBtn || hasPassword);
             var loggedIn = !hasLogin && (hasLoggedInMenu || path.indexOf('/dashboard') >= 0 || path.indexOf('/devicemaster/') >= 0 || path.indexOf('/vehiclemaster/') >= 0);
+            var accountUser = '';
+            if (loggedIn) {
+                var userSelectors = [
+                    'a[title*="Change password"]',
+                    'a[title*="password"]',
+                    'a[title*="Change"]',
+                    '.nk-user-name',
+                    '.user-name',
+                    '.username',
+                    'a[href*="Profile"]',
+                    'a[href*="ChangePassword"]'
+                ];
+                for (var i = 0; i < userSelectors.length; i++) {
+                    var el = document.querySelector(userSelectors[i]);
+                    if (el) {
+                        var t = (el.textContent || '').replace(/\s+/g, ' ').trim();
+                        if (t && t.length <= 60 && !/^(dashboard|masters|reports|logout|logoff|menu)$/i.test(t)) {
+                            accountUser = t;
+                            break;
+                        }
+                    }
+                }
+            }
             return JSON.stringify({
                 url: (window.location.href || '').toLowerCase(),
                 hasLogin: hasLogin,
                 hasLoggedInMenu: hasLoggedInMenu,
-                loggedIn: loggedIn
+                loggedIn: loggedIn,
+                accountUser: accountUser
             });
         })();
     """.trimIndent()
@@ -78,14 +102,20 @@ object PortalScripts {
         (function() {
             try {
                 var candidates = [
-                    '.nk-user-name', '.user-name', '.username', '.nk-readonly',
-                    'a[href*="Profile"]', 'a[href*="ChangePassword"]', '.dropdown-toggle'
+                    'a[title*="Change password"]',
+                    'a[title*="password"]',
+                    'a[title*="Change"]',
+                    '.nk-user-name',
+                    '.user-name',
+                    '.username',
+                    'a[href*="Profile"]',
+                    'a[href*="ChangePassword"]'
                 ];
                 for (var i = 0; i < candidates.length; i++) {
                     var el = document.querySelector(candidates[i]);
                     if (el) {
                         var t = (el.textContent || '').replace(/\s+/g, ' ').trim();
-                        if (t && t.length <= 40 && !/dashboard|masters|reports|logout|logoff|menu/i.test(t)) {
+                        if (t && t.length <= 60 && !/^(dashboard|masters|reports|logout|logoff|menu)$/i.test(t)) {
                             return t;
                         }
                     }

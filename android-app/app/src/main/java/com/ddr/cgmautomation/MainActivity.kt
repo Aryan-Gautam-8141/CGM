@@ -64,9 +64,12 @@ import com.ddr.cgmautomation.databinding.DialogVehicleRegBinding
 import com.ddr.cgmautomation.model.DeviceEntry
 import com.ddr.cgmautomation.model.VehicleEntry
 import com.ddr.cgmautomation.network.CgmPortalClient
+import com.ddr.cgmautomation.network.DetectedPortalProfile
 import com.ddr.cgmautomation.network.Ipv4TunnelProxy
 import com.ddr.cgmautomation.network.PortalAccountModelCheck
+import com.ddr.cgmautomation.network.PortalProfileIdentity
 import com.ddr.cgmautomation.network.PortalSubmitResult
+import com.ddr.cgmautomation.network.ProfileRouteKind
 import com.ddr.cgmautomation.network.VentelAccountConfig
 import com.ddr.cgmautomation.network.VentelClient
 import com.ddr.cgmautomation.network.VentelTokenCache
@@ -133,6 +136,9 @@ class MainActivity : AppCompatActivity() {
         var cookieManager: CookieManager? = null
         @Volatile
         var isLoggedIn: Boolean = false
+        @Volatile
+        var detectedIdentity: PortalProfileIdentity? = null
+        val probeInFlight = AtomicBoolean(false)
         @Volatile
         var lastKeepAliveOkMs: Long = 0L
         var lastMainFrameError: String = ""
@@ -1021,6 +1027,7 @@ class MainActivity : AppCompatActivity() {
         val normMode = normalizePortalMode(mode)
         CgmPortalClient.clearSessionCaches(normMode)
         sessionFor(normMode).isLoggedIn = false
+        sessionFor(normMode).detectedIdentity = null
         sessionFor(normMode).lastKeepAliveOkMs = 0L
         updateSessionBadge()
 
@@ -1168,11 +1175,31 @@ class MainActivity : AppCompatActivity() {
                     val json = parseJsJsonResult(raw)
                     val loggedIn = json.optBoolean("loggedIn", false)
                     val hasLogin = json.optBoolean("hasLogin", false)
+                    val bannerUser = json.optString("accountUser", "").trim()
                     val wasLoggedIn = curSess.isLoggedIn
                     if (hasLogin) {
                         CgmPortalClient.clearSessionCaches(curMode)
+                        curSess.detectedIdentity = null
                     }
                     curSess.isLoggedIn = loggedIn
+                    if (loggedIn && bannerUser.isNotBlank()) {
+                        val existingId = curSess.detectedIdentity
+                        val userChanged = existingId != null &&
+                            existingId.bannerUser.isNotBlank() &&
+                            !existingId.bannerUser.equals(bannerUser, ignoreCase = true)
+                        if (userChanged) {
+                            CgmPortalClient.clearSessionCaches(curMode)
+                        }
+                        val modelsForClassify = if (userChanged) emptyMap() else existingId?.availableModels.orEmpty()
+                        val agencyForClassify = if (userChanged) "" else existingId?.agencyName.orEmpty()
+                        curSess.detectedIdentity = CgmPortalClient.classifyAccountIdentity(
+                            models = modelsForClassify,
+                            bannerUser = bannerUser,
+                            agencyName = agencyForClassify,
+                            expectedBullUser = expectedPortalUser(AppPrefs.MODE_GPSBULL),
+                            expectedTraxUser = expectedPortalUser(AppPrefs.MODE_TRAXSMART)
+                        )
+                    }
                     if (loggedIn && !multiProfileSupported) {
                         captureFallbackCookies(curMode)
                     }
@@ -1204,7 +1231,20 @@ class MainActivity : AppCompatActivity() {
                                 }
                             }.getOrDefault("")
                             if (arrJson.startsWith("[")) {
-                                CgmPortalClient.cacheAccountModelsFromJsonArray(arrJson, mode = curMode)
+                                val models = CgmPortalClient.cacheAccountModelsFromJsonArray(arrJson, accountUser = bannerUser, mode = curMode)
+                                if (models.isNotEmpty()) {
+                                    val prevId = curSess.detectedIdentity
+                                    val id = CgmPortalClient.classifyAccountIdentity(
+                                        models = models,
+                                        bannerUser = bannerUser.ifBlank { prevId?.bannerUser.orEmpty() },
+                                        agencyName = prevId?.agencyName.orEmpty(),
+                                        expectedBullUser = expectedPortalUser(AppPrefs.MODE_GPSBULL),
+                                        expectedTraxUser = expectedPortalUser(AppPrefs.MODE_TRAXSMART)
+                                    )
+                                    curSess.detectedIdentity = id
+                                    CgmPortalClient.cacheAccountModels(models, id.bannerUser, curMode, id.agencyName, id)
+                                    updateSessionBadge()
+                                }
                             }
                         }
                     }
@@ -1218,14 +1258,26 @@ class MainActivity : AppCompatActivity() {
                     if (loggedIn) {
                         if (pendingQuickLoginMode == curMode) pendingQuickLoginMode = null
                         curSess.lastKeepAliveOkMs = System.currentTimeMillis()
-                        curSess.lastStatusText = "${modeLabel(curMode)} logged in (${shortUrl(url)}). Ready!"
+                        val idSuffix = curSess.detectedIdentity?.let { id ->
+                            when (id.detectedProfile) {
+                                DetectedPortalProfile.GPSBULL, DetectedPortalProfile.TRAXSMART -> " — ${id.displayName}"
+                                DetectedPortalProfile.CONFLICT -> " — WRONG ID (${id.displayName})!"
+                                DetectedPortalProfile.UNKNOWN -> ""
+                            }
+                        }.orEmpty()
+                        curSess.lastStatusText = "${modeLabel(curMode)} logged in$idSuffix (${shortUrl(url)})."
                         if (isDisplayed()) {
                             updateBrowserStatus(curSess.lastStatusText)
                         }
                         if (pendingResumeKind != PendingResumeKind.NONE && pendingResumeMode == curMode) {
                             resumePendingWorkflowAfterLogin()
-                        } else if (!wasLoggedIn) {
-                            runIo { ensureDepotMapUnified(mode = curMode, sessionAlreadyVerified = true) }
+                        } else {
+                            if (curSess.detectedIdentity?.availableModels.isNullOrEmpty() && !networkRequestInFlight && !activeBatchRunning) {
+                                probeSessionProfileAsync(curMode, showToast = false)
+                            }
+                            if (!wasLoggedIn && !networkRequestInFlight && !activeBatchRunning) {
+                                runIo { ensureDepotMapUnified(mode = curMode, sessionAlreadyVerified = true) }
+                            }
                         }
                     } else if (hasLogin) {
                         if (pendingQuickLoginMode == curMode) {
@@ -1607,6 +1659,21 @@ class MainActivity : AppCompatActivity() {
 
         setupSwipeToDismissAlertBanner()
 
+        binding.btnVerifyProfiles.setOnClickListener {
+            val curMode = prefs.deviceMode
+            val wv = getWebViewForMode(curMode)
+            if (wv == null) {
+                Toast.makeText(this, "Open Portal Browser first to verify ${modeLabel(curMode)}.", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            if (!sessionFor(curMode).isLoggedIn) {
+                Toast.makeText(this, "${modeLabel(curMode)} is not logged in yet.", Toast.LENGTH_SHORT).show()
+                binding.bottomNav.selectedItemId = R.id.nav_browser
+                return@setOnClickListener
+            }
+            probeSessionProfileAsync(curMode, showToast = true)
+        }
+
         binding.btnOpenLoginBrowser.setOnClickListener {
             binding.bottomNav.selectedItemId = R.id.nav_browser
         }
@@ -1680,15 +1747,6 @@ class MainActivity : AppCompatActivity() {
 
         binding.btnStartWorkflow.setOnClickListener {
             startDeviceToVehicleWorkflow()
-        }
-
-        binding.btnVehicleOnly.setOnClickListener {
-            clearPendingBatch()
-            showVehicleRegDialog(
-                prefillImei = "",
-                allowEditImei = true,
-                headerNote = "Enter Vehicle Reg No and Device IMEI."
-            )
         }
 
         binding.btnBrowserBack.setOnClickListener {
@@ -1982,31 +2040,34 @@ class MainActivity : AppCompatActivity() {
         }
 
         val session = sessionFor(normMode)
-        // If this profile is already logged in, don't wipe its session accidentally — let the user reuse or re-login.
-        if (session.isLoggedIn) {
+        val expectedProfile = if (normMode == AppPrefs.MODE_TRAXSMART) DetectedPortalProfile.TRAXSMART else DetectedPortalProfile.GPSBULL
+        val curId = session.detectedIdentity
+        // If this profile is already logged in AND verified as the right account, offer reuse or re-login.
+        if (session.isLoggedIn && (curId == null || curId.detectedProfile == expectedProfile)) {
+            val activeName = curId?.displayName ?: label
             showManagedDialog {
                 AlertDialog.Builder(this)
-                    .setTitle("$label Already Logged In")
+                    .setTitle("$activeName Already Logged In")
                     .setMessage(
                         "$label session is already active (no CAPTCHA needed).\n" +
                             "The other account's session will stay untouched either way."
                     )
                     .setPositiveButton("Use Current Session") { _, _ ->
                         updateSessionBadge()
-                        Toast.makeText(this, "Switched to active $label session!", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(this, "Switched to active $activeName session!", Toast.LENGTH_SHORT).show()
                     }
                     .setNegativeButton("Re-Login ($label Only)") { _, _ ->
-                        beginFreshLoginForMode(normMode)
+                        beginFreshLoginForMode(normMode, forceClearCookies = true)
                     }
                     .create()
             }
             return
         }
 
-        beginFreshLoginForMode(normMode)
+        beginFreshLoginForMode(normMode, forceClearCookies = session.isLoggedIn)
     }
 
-    private fun beginFreshLoginForMode(mode: String) {
+    private fun beginFreshLoginForMode(mode: String, forceClearCookies: Boolean = false) {
         val normMode = normalizePortalMode(mode)
         val label = modeLabel(normMode)
         val wv = ensureWebViewForMode(normMode, loadInitialUrl = false) ?: run {
@@ -2020,13 +2081,24 @@ class MainActivity : AppCompatActivity() {
         binding.bottomNav.selectedItemId = R.id.nav_browser
         showWebViewForMode(normMode)
 
+        if (forceClearCookies || curSess.isLoggedIn) {
+            // Wipe ONLY this account's cookies so the other account's session remains logged in!
+            curSess.lastStatusText = "Clearing $label slot & opening login page (other ID stays logged in)..."
+            updateBrowserStatus(curSess.lastStatusText)
+            clearCookiesForModeOnly(normMode) {
+                if (pendingQuickLoginMode == normMode && getWebViewForMode(normMode) === wv) {
+                    wv.loadUrl(PortalScripts.BASE_URL)
+                }
+            }
+            return
+        }
+
         wv.evaluateJavascript(PortalScripts.checkLoginStateJs()) { raw ->
             if (!isUiAlive() || pendingQuickLoginMode != normMode) return@evaluateJavascript
             val hasLogin = parseJsJsonResult(raw).optBoolean("hasLogin", false)
             if (hasLogin && !curSess.isLoggedIn) {
                 tryApplyPendingQuickLogin(wv, normMode)
             } else {
-                // Wipe ONLY this account's cookies so the other account's session remains logged in!
                 curSess.lastStatusText = "Opening fresh login page for $label (other ID stays logged in)..."
                 updateBrowserStatus(curSess.lastStatusText)
                 clearCookiesForModeOnly(normMode) {
@@ -2380,6 +2452,121 @@ class MainActivity : AppCompatActivity() {
         queueDevicesAndVerifyPortalSession(mutableListOf(device))
     }
 
+    private fun expectedPortalUser(mode: String): String =
+        if (normalizePortalMode(mode) == AppPrefs.MODE_TRAXSMART) {
+            prefs.getPortalUsername(AppPrefs.MODE_TRAXSMART).ifBlank { "Sparkle" }
+        } else {
+            prefs.getPortalUsername(AppPrefs.MODE_GPSBULL).ifBlank { "Proprietorship" }
+        }
+
+    private fun resolveRequiredModeForDevice(device: DeviceEntry, fallbackMode: String): String = when (device.modelValue) {
+        "129" -> AppPrefs.MODE_TRAXSMART
+        "102" -> AppPrefs.MODE_GPSBULL
+        else -> normalizePortalMode(fallbackMode)
+    }
+
+    private fun probeSessionProfileAsync(mode: String, showToast: Boolean) {
+        val normMode = normalizePortalMode(mode)
+        val sess = sessionFor(normMode)
+        if (!sess.isLoggedIn || networkRequestInFlight || activeBatchRunning) return
+        if (!sess.probeInFlight.compareAndSet(false, true)) return
+        updateSessionBadge()
+
+        runIo(
+            onError = {
+                sess.probeInFlight.set(false)
+                runUi { updateSessionBadge() }
+            }
+        ) {
+            try {
+                val res = probePortalIdentityBlocking(normMode, useCache = false)
+                runUi {
+                    if (res.sessionExpired) {
+                        setSessionLoggedIn(normMode, false)
+                        if (showToast) {
+                            Toast.makeText(this, "${modeLabel(normMode)} session expired — please login.", Toast.LENGTH_SHORT).show()
+                        }
+                    } else if (res.identity != null) {
+                        sess.detectedIdentity = res.identity
+                        updateSessionBadge()
+                        val expected = if (normMode == AppPrefs.MODE_TRAXSMART) DetectedPortalProfile.TRAXSMART else DetectedPortalProfile.GPSBULL
+                        val isMatch = res.identity.detectedProfile == expected
+                        if (showToast) {
+                            val msg = if (isMatch) {
+                                "${modeLabel(normMode)} verified: ${res.identity.displayName} ✓"
+                            } else {
+                                "WRONG ID in ${modeLabel(normMode)} slot: ${res.identity.displayName}!"
+                            }
+                            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                        } else if (!isMatch && res.identity.detectedProfile != DetectedPortalProfile.UNKNOWN) {
+                            showPersistentAlreadyAddedBanner(
+                                "Wrong Portal Profile Open",
+                                "${modeLabel(normMode)} slot has ${res.identity.displayName} logged in (expected ${expectedPortalUser(normMode)})."
+                            )
+                        }
+                    }
+                }
+            } finally {
+                sess.probeInFlight.set(false)
+                runUi { updateSessionBadge() }
+            }
+        }
+    }
+
+    private data class ProfileProbeResult(
+        val sessionExpired: Boolean = false,
+        val identity: PortalProfileIdentity? = null,
+        val error: String = ""
+    )
+
+    private fun probePortalIdentityBlocking(mode: String, useCache: Boolean): ProfileProbeResult {
+        val normMode = normalizePortalMode(mode)
+        if (useCache) {
+            CgmPortalClient.getCachedIdentityOrNull(normMode)?.let { cached ->
+                if (cached.availableModels.isNotEmpty()) {
+                    return ProfileProbeResult(identity = cached)
+                }
+            }
+        }
+        val bannerUser = readAccountUserFromDomBlocking(normMode)
+        val wvRes = webViewSameOriginFetch(normMode, "/DeviceMaster/ViewDeviceList", "GET", null, ajax = false, timeoutMs = 15_000L)
+        if (wvRes.available && wvRes.status > 0) {
+            if (wvRes.sessionExpired) {
+                return ProfileProbeResult(sessionExpired = true, error = "WebView HTTP ${wvRes.status} -> ${wvRes.finalUrl.ifBlank { "login" }}")
+            }
+            if (wvRes.status in 200..299) {
+                val models = CgmPortalClient.extractModelOptionsFromHtml(wvRes.body)
+                val agency = CgmPortalClient.extractAgencyNameFromHtml(wvRes.body)
+                val identity = CgmPortalClient.classifyAccountIdentity(
+                    models = models,
+                    bannerUser = bannerUser,
+                    agencyName = agency,
+                    expectedBullUser = expectedPortalUser(AppPrefs.MODE_GPSBULL),
+                    expectedTraxUser = expectedPortalUser(AppPrefs.MODE_TRAXSMART)
+                )
+                sessionFor(normMode).detectedIdentity = identity
+                CgmPortalClient.cacheAccountModels(models, identity.bannerUser, normMode, identity.agencyName, identity)
+                return ProfileProbeResult(identity = identity)
+            }
+            return ProfileProbeResult(error = "HTTP ${wvRes.status} checking portal profile.")
+        }
+        val domModels = readDeviceModelsFromDomBlocking(normMode)
+        if (domModels.isNotEmpty()) {
+            val prevAgency = sessionFor(normMode).detectedIdentity?.agencyName.orEmpty()
+            val identity = CgmPortalClient.classifyAccountIdentity(
+                models = domModels,
+                bannerUser = bannerUser,
+                agencyName = prevAgency,
+                expectedBullUser = expectedPortalUser(AppPrefs.MODE_GPSBULL),
+                expectedTraxUser = expectedPortalUser(AppPrefs.MODE_TRAXSMART)
+            )
+            sessionFor(normMode).detectedIdentity = identity
+            CgmPortalClient.cacheAccountModels(domModels, identity.bannerUser, normMode, identity.agencyName, identity)
+            return ProfileProbeResult(identity = identity)
+        }
+        return ProfileProbeResult(error = wvRes.error.ifBlank { "Portal browser unavailable to verify active profile." })
+    }
+
     private fun readDeviceModelsFromDomBlocking(mode: String): Map<String, String> {
         val normMode = normalizePortalMode(mode)
         val latch = CountDownLatch(1)
@@ -2418,52 +2605,36 @@ class MainActivity : AppCompatActivity() {
     private fun verifyPortalAccountMatchesDevice(
         mode: String,
         device: DeviceEntry,
-        useCache: Boolean = true
+        useCache: Boolean = false
     ): PortalAccountModelCheck {
         val normMode = normalizePortalMode(mode)
-        if (useCache) {
-            CgmPortalClient.getCachedAccountModelsOrNull(normMode)?.let { (models, userHint) ->
-                return CgmPortalClient.evaluateAccountModelMatch(
-                    expectedModelValue = device.modelValue,
-                    expectedModelName = device.modelName,
-                    availableModels = models,
-                    accountUser = userHint
-                )
-            }
-        }
-        val domModels = readDeviceModelsFromDomBlocking(normMode)
-        if (domModels.isNotEmpty()) {
-            val userHint = CgmPortalClient.getCachedAccountModelsOrNull(normMode)?.second.orEmpty()
-            return CgmPortalClient.evaluateAccountModelMatch(
-                expectedModelValue = device.modelValue,
-                expectedModelName = device.modelName,
-                availableModels = domModels,
-                accountUser = userHint
+        val probe = probePortalIdentityBlocking(normMode, useCache = useCache)
+        if (probe.sessionExpired) {
+            return PortalAccountModelCheck(
+                ok = false,
+                matches = false,
+                sessionExpired = true,
+                message = probe.error
             )
         }
-        val wvRes = webViewSameOriginFetch(normMode, "/DeviceMaster/ViewDeviceList", "GET", null, ajax = false)
-        if (wvRes.available && wvRes.status > 0) {
-            if (wvRes.sessionExpired) {
-                return PortalAccountModelCheck(
-                    ok = false,
-                    matches = false,
-                    sessionExpired = true,
-                    message = "WebView HTTP ${wvRes.status} -> ${wvRes.finalUrl.ifBlank { "login" }}"
-                )
-            }
-            if (wvRes.status in 200..299) {
-                val models = CgmPortalClient.extractModelOptionsFromHtml(wvRes.body)
-                val userHint = readAccountUserFromDomBlocking(normMode)
-                CgmPortalClient.cacheAccountModels(models, userHint, normMode)
-                return CgmPortalClient.evaluateAccountModelMatch(
-                    expectedModelValue = device.modelValue,
-                    expectedModelName = device.modelName,
-                    availableModels = models,
-                    accountUser = userHint
-                )
-            }
-        }
-        return PortalAccountModelCheck(ok = true, matches = true)
+        val id = probe.identity
+            ?: return PortalAccountModelCheck(
+                ok = true,
+                matches = false,
+                message = "Could not verify which CGM portal profile is currently open (${probe.error}).\n\nNothing was submitted. Please check your connection or open Portal Browser and retry."
+            )
+        val expectedUser = expectedPortalUser(normMode)
+        val otherExpectedUser = expectedPortalUser(otherMode(normMode))
+        return CgmPortalClient.evaluateAccountModelMatch(
+            expectedModelValue = device.modelValue,
+            expectedModelName = device.modelName,
+            availableModels = id.availableModels,
+            accountUser = id.bannerUser,
+            agencyName = id.agencyName,
+            expectedUser = expectedUser,
+            otherExpectedUser = otherExpectedUser,
+            failClosedWhenUnknown = true
+        )
     }
 
     private fun readAccountUserFromDomBlocking(mode: String): String {
@@ -2495,30 +2666,42 @@ class MainActivity : AppCompatActivity() {
         return user.trim()
     }
 
-    private fun showAccountMismatchDialog(message: String) {
+    private fun showAccountMismatchDialog(
+        message: String,
+        targetMode: String = activeWorkflowMode,
+        offerReLogin: Boolean = true
+    ) {
+        val normMode = normalizePortalMode(targetMode)
+        val expectedName = expectedPortalUser(normMode)
         showManagedDialog {
-            AlertDialog.Builder(this)
+            val builder = AlertDialog.Builder(this)
                 .setTitle("Wrong Portal ID / Mismatch")
                 .setMessage(message)
                 .setCancelable(false)
-                .setPositiveButton("Open Portal Browser") { _, _ ->
-                    binding.bottomNav.selectedItemId = R.id.nav_browser
+            if (offerReLogin) {
+                builder.setPositiveButton("Re-Login as $expectedName") { _, _ ->
+                    beginFreshLoginForMode(normMode, forceClearCookies = true)
                 }
-                .setNegativeButton("Close", null)
-                .create()
+            } else {
+                builder.setPositiveButton("Open Portal Browser") { _, _ ->
+                    binding.bottomNav.selectedItemId = R.id.nav_browser
+                    showWebViewForMode(normMode)
+                }
+            }
+            builder.setNegativeButton("Close", null).create()
         }
     }
 
     private fun queueDevicesAndVerifyPortalSession(list: MutableList<DeviceEntry>) {
-        val wfMode = prefs.deviceMode
-        activeWorkflowMode = wfMode
+        val expectedDevice = list.first()
+        val requiredMode = resolveRequiredModeForDevice(expectedDevice, prefs.deviceMode)
+        activeWorkflowMode = requiredMode
         pendingDevices = list
         pendingResumeKind = PendingResumeKind.NONE
         activeBatchRunning = true
-        setLastStatus("Checking ${modeLabel(wfMode)} session & ID match...")
+        setLastStatus("Checking ${modeLabel(requiredMode)} (${expectedPortalUser(requiredMode)}) profile match...")
         updateActionButtonsEnabled()
 
-        val expectedDevice = list.first()
         runIo(
             onError = { err ->
                 runUi {
@@ -2530,53 +2713,103 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         ) {
+            // Check if the required slot is logged in; if not, check whether the OTHER slot holds the verified profile.
             networkRequestInFlight = true
             val sessionCheck = try {
-                fetchUnassignedDevicesUnified(wfMode)
+                fetchUnassignedDevicesUnified(requiredMode)
             } finally {
                 networkRequestInFlight = false
             }
-            if (sessionCheck.sessionExpired || !sessionCheck.ok) {
-                runUi {
-                    if (sessionCheck.sessionExpired) {
-                        prefs.appendLog("SESSION", "Precheck (${modeLabel(wfMode)})", "EXPIRED", sessionCheck.error)
-                        refreshAuditLogs()
-                        setSessionLoggedIn(wfMode, false)
-                        promptLoginAndResume(PendingResumeKind.DEVICE_QUEUE, wfMode)
-                    } else {
-                        clearPendingBatch()
-                        setLastStatus("Portal check failed: ${sessionCheck.error}")
-                        showErrorDialog("Portal Connection Error", sessionCheck.error)
+
+            if (sessionCheck.sessionExpired) {
+                val other = otherMode(requiredMode)
+                val otherSess = sessionFor(other)
+                if (multiProfileSupported && otherSess.isLoggedIn && otherSess.detectedIdentity?.detectedProfile == (if (requiredMode == AppPrefs.MODE_TRAXSMART) DetectedPortalProfile.TRAXSMART else DetectedPortalProfile.GPSBULL)) {
+                    activeWorkflowMode = other
+                    runUi {
+                        updateActionButtonsEnabled()
+                        Toast.makeText(this, "Auto-switched to verified ${expectedPortalUser(requiredMode)} session!", Toast.LENGTH_SHORT).show()
+                        processNextDevice()
                     }
+                    return@runIo
+                }
+                runUi {
+                    prefs.appendLog("SESSION", "Precheck (${modeLabel(requiredMode)})", "EXPIRED", sessionCheck.error)
+                    refreshAuditLogs()
+                    setSessionLoggedIn(requiredMode, false)
+                    promptLoginAndResume(PendingResumeKind.DEVICE_QUEUE, requiredMode)
                 }
                 return@runIo
             }
 
+            if (!sessionCheck.ok) {
+                runUi {
+                    clearPendingBatch()
+                    setLastStatus("Portal check failed: ${sessionCheck.error}")
+                    showErrorDialog("Portal Connection Error", sessionCheck.error)
+                }
+                return@runIo
+            }
+
+            // Always do a FRESH read-only cross-check (banner user + Agency Name + ModelId) before submitting anything.
             networkRequestInFlight = true
             val modelCheck = try {
-                verifyPortalAccountMatchesDevice(wfMode, expectedDevice, useCache = true)
+                verifyPortalAccountMatchesDevice(requiredMode, expectedDevice, useCache = false)
             } finally {
                 networkRequestInFlight = false
             }
+            val routeDecision = CgmPortalClient.decideProfileRoute(
+                requiredMode = requiredMode,
+                targetSlotLoggedIn = !modelCheck.sessionExpired,
+                targetSlotIdentity = sessionFor(requiredMode).detectedIdentity,
+                otherSlotLoggedIn = sessionFor(otherMode(requiredMode)).isLoggedIn,
+                otherSlotIdentity = sessionFor(otherMode(requiredMode)).detectedIdentity,
+                expectedBullUser = expectedPortalUser(AppPrefs.MODE_GPSBULL),
+                expectedTraxUser = expectedPortalUser(AppPrefs.MODE_TRAXSMART)
+            )
             runUi {
+                updateSessionBadge()
                 when {
                     modelCheck.sessionExpired -> {
-                        prefs.appendLog("SESSION", "Model check (${modeLabel(wfMode)})", "EXPIRED", modelCheck.message)
+                        prefs.appendLog("SESSION", "Profile check (${modeLabel(requiredMode)})", "EXPIRED", modelCheck.message)
                         refreshAuditLogs()
-                        setSessionLoggedIn(wfMode, false)
-                        promptLoginAndResume(PendingResumeKind.DEVICE_QUEUE, wfMode)
+                        setSessionLoggedIn(requiredMode, false)
+                        promptLoginAndResume(PendingResumeKind.DEVICE_QUEUE, requiredMode)
                     }
-                    !modelCheck.matches -> {
+                    routeDecision.kind == ProfileRouteKind.AUTO_SWITCH_TO_OTHER_SLOT -> {
+                        activeWorkflowMode = routeDecision.targetMode
+                        sessionFor(routeDecision.targetMode).lastKeepAliveOkMs = System.currentTimeMillis()
+                        updateActionButtonsEnabled()
+                        Toast.makeText(this, "Auto-switched to verified ${routeDecision.detectedName} session!", Toast.LENGTH_SHORT).show()
+                        processNextDevice()
+                    }
+                    !modelCheck.matches || routeDecision.kind == ProfileRouteKind.SHOW_MISMATCH_DIALOG -> {
                         clearPendingBatch()
-                        val detail = modelCheck.message.replace("\n", " | ").take(450)
+                        val msg = if (!modelCheck.matches && modelCheck.message.isNotBlank()) modelCheck.message else routeDecision.message
+                        val detail = msg.replace("\n", " | ").take(450)
                         prefs.appendLog("MISMATCH", expectedDevice.modelName, "BLOCKED", detail)
                         refreshAuditLogs()
-                        setLastStatus("Blocked: wrong CGM portal ID logged in (nothing submitted).")
-                        showAccountMismatchDialog(modelCheck.message)
+                        setLastStatus("Blocked: wrong CGM portal profile logged in (nothing submitted).")
+                        showAccountMismatchDialog(
+                            message = msg,
+                            targetMode = requiredMode,
+                            offerReLogin = routeDecision.kind == ProfileRouteKind.SHOW_MISMATCH_DIALOG || modelCheck.availableModels.isNotEmpty()
+                        )
+                    }
+                    routeDecision.kind == ProfileRouteKind.BLOCK_UNVERIFIED -> {
+                        clearPendingBatch()
+                        prefs.appendLog("MISMATCH", expectedDevice.modelName, "UNVERIFIED", routeDecision.message)
+                        refreshAuditLogs()
+                        setLastStatus("Blocked: could not verify portal profile (nothing submitted).")
+                        showAccountMismatchDialog(
+                            message = routeDecision.message,
+                            targetMode = requiredMode,
+                            offerReLogin = false
+                        )
                     }
                     else -> {
-                        sessionFor(wfMode).lastKeepAliveOkMs = System.currentTimeMillis()
-                        setSessionLoggedIn(wfMode, true)
+                        sessionFor(requiredMode).lastKeepAliveOkMs = System.currentTimeMillis()
+                        setSessionLoggedIn(requiredMode, true)
                         updateActionButtonsEnabled()
                         processNextDevice()
                     }
@@ -2650,10 +2883,33 @@ class MainActivity : AppCompatActivity() {
                 } finally {
                     networkRequestInFlight = false
                 }
+            } else if (sessionCheck.ok && kind == PendingResumeKind.VEHICLE_PREFLIGHT) {
+                networkRequestInFlight = true
+                try {
+                    val vProbe = probePortalIdentityBlocking(wfMode, useCache = false)
+                    val reqProfile = if (wfMode == AppPrefs.MODE_TRAXSMART) DetectedPortalProfile.TRAXSMART else DetectedPortalProfile.GPSBULL
+                    when {
+                        vProbe.sessionExpired -> PortalAccountModelCheck(ok = false, matches = false, sessionExpired = true, message = vProbe.error)
+                        vProbe.identity == null -> PortalAccountModelCheck(ok = true, matches = false, message = "Could not verify active profile (${vProbe.error}). Nothing was submitted.")
+                        vProbe.identity.detectedProfile != reqProfile -> PortalAccountModelCheck(
+                            ok = true,
+                            matches = false,
+                            accountUser = vProbe.identity.bannerUser,
+                            agencyName = vProbe.identity.agencyName,
+                            detectedProfile = vProbe.identity.detectedProfile,
+                            availableModels = vProbe.identity.availableModels,
+                            message = "Logged in as ${vProbe.identity.displayName}, expected ${expectedPortalUser(wfMode)}.\n\nNothing was submitted."
+                        )
+                        else -> PortalAccountModelCheck(ok = true, matches = true, detectedProfile = vProbe.identity.detectedProfile, availableModels = vProbe.identity.availableModels)
+                    }
+                } finally {
+                    networkRequestInFlight = false
+                }
             } else {
                 PortalAccountModelCheck(ok = true, matches = true)
             }
             runUi {
+                updateSessionBadge()
                 when {
                     sessionCheck.sessionExpired || modelCheck.sessionExpired -> {
                         activeBatchRunning = false
@@ -2670,13 +2926,17 @@ class MainActivity : AppCompatActivity() {
                         showErrorDialog("Portal Connection Error", sessionCheck.error)
                     }
                     !modelCheck.matches -> {
-                        val expectedName = expectedDevice?.modelName.orEmpty().ifBlank { "Device" }
+                        val expectedName = expectedDevice?.modelName.orEmpty().ifBlank { modeLabel(wfMode) }
                         clearPendingBatch()
                         prefs.appendLog("MISMATCH", expectedName, "BLOCKED", modelCheck.message.replace("\n", " | ").take(450))
                         refreshAuditLogs()
                         setLastStatus("Blocked: wrong CGM portal ID logged in (nothing submitted).")
                         binding.bottomNav.selectedItemId = R.id.nav_automation
-                        showAccountMismatchDialog(modelCheck.message)
+                        showAccountMismatchDialog(
+                            message = modelCheck.message,
+                            targetMode = wfMode,
+                            offerReLogin = modelCheck.availableModels.isNotEmpty() || modelCheck.accountUser.isNotBlank() || modelCheck.agencyName.isNotBlank()
+                        )
                     }
                     else -> {
                         sessionFor(wfMode).lastKeepAliveOkMs = System.currentTimeMillis()
@@ -2719,7 +2979,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showDeviceReviewDialog(dev: DeviceEntry) {
-        val networkLabel = if (isTraxSmartMode()) "SIM Network      " else "Billing Network  "
+        val networkLabel = if (activeWorkflowMode == AppPrefs.MODE_TRAXSMART) "SIM Network      " else "Billing Network  "
         val msg = """
             Device Id / IMEI : ${dev.imei}
             ICCID            : ${dev.iccid}
@@ -2981,7 +3241,7 @@ class MainActivity : AppCompatActivity() {
                 vehicleReg,
                 imei,
                 rtoMapping,
-                includeOptionalServiceType = !isTraxSmartMode()
+                includeOptionalServiceType = activeWorkflowMode != AppPrefs.MODE_TRAXSMART
             )
         }
             .getOrElse {
@@ -3214,7 +3474,7 @@ class MainActivity : AppCompatActivity() {
                             regRaw,
                             imeiRaw,
                             rtoMapping,
-                            includeOptionalServiceType = !isTraxSmartMode()
+                            includeOptionalServiceType = activeWorkflowMode != AppPrefs.MODE_TRAXSMART
                         )
                     }.getOrElse { err ->
                         dialogBinding.etVehicleReg.error = err.message ?: "Enter valid Vehicle Reg No"
@@ -3360,25 +3620,44 @@ class MainActivity : AppCompatActivity() {
         updateSessionBadge()
     }
 
+    private fun formatSlotBadge(mode: String): String {
+        val shortTag = if (mode == AppPrefs.MODE_TRAXSMART) "Trax" else "Bull"
+        val sess = sessionFor(mode)
+        if (!sess.isLoggedIn) return "$shortTag: Logged Out"
+        if (sess.probeInFlight.get()) return "$shortTag: Checking..."
+        val id = sess.detectedIdentity
+        val expected = if (mode == AppPrefs.MODE_TRAXSMART) DetectedPortalProfile.TRAXSMART else DetectedPortalProfile.GPSBULL
+        return when {
+            id == null || id.detectedProfile == DetectedPortalProfile.UNKNOWN -> "$shortTag: Unverified"
+            id.detectedProfile == expected -> "$shortTag: ${id.displayName} ✓"
+            else -> "$shortTag: WRONG (${id.displayName})!"
+        }
+    }
+
     private fun updateSessionBadge() {
         val activeMode = prefs.deviceMode
-        val activeOk = sessionFor(activeMode).isLoggedIn
-        val bullTxt = if (bullSession.isLoggedIn) "Bull ✓" else "Bull ✕"
-        val traxTxt = if (traxSession.isLoggedIn) "Trax ✓" else "Trax ✕"
-        val modeTag = if (multiProfileSupported) "Dual" else "Swap"
-        if (activeOk) {
-            binding.tvSessionBadge.setTextColor(getColor(R.color.cgm_success))
-            binding.tvSessionBadge.text = "$bullTxt  |  $traxTxt  ($modeTag Ready)"
-        } else {
-            binding.tvSessionBadge.setTextColor(getColor(R.color.cgm_warning))
-            binding.tvSessionBadge.text = "$bullTxt  |  $traxTxt  (${modeLabel(activeMode)} Login Needed)"
+        val activeSess = sessionFor(activeMode)
+        val activeExpected = if (activeMode == AppPrefs.MODE_TRAXSMART) DetectedPortalProfile.TRAXSMART else DetectedPortalProfile.GPSBULL
+        val activeProfile = activeSess.detectedIdentity?.detectedProfile
+        val hasMismatch = bullSession.isLoggedIn && bullSession.detectedIdentity?.let {
+            it.detectedProfile == DetectedPortalProfile.TRAXSMART || it.detectedProfile == DetectedPortalProfile.CONFLICT
+        } == true || traxSession.isLoggedIn && traxSession.detectedIdentity?.let {
+            it.detectedProfile == DetectedPortalProfile.GPSBULL || it.detectedProfile == DetectedPortalProfile.CONFLICT
+        } == true
+
+        val badgeText = "${formatSlotBadge(AppPrefs.MODE_GPSBULL)}  |  ${formatSlotBadge(AppPrefs.MODE_TRAXSMART)}"
+        val colorRes = when {
+            hasMismatch -> R.color.cgm_error
+            activeSess.isLoggedIn && activeProfile == activeExpected -> R.color.cgm_success
+            else -> R.color.cgm_warning
         }
+        binding.tvSessionBadge.setTextColor(getColor(colorRes))
+        binding.tvSessionBadge.text = badgeText
     }
 
     private fun updateActionButtonsEnabled(forceBusy: Boolean = false) {
         val enabled = !forceBusy && !(activeBatchRunning || traxLookupInFlight || networkRequestInFlight)
         binding.btnStartWorkflow.isEnabled = enabled
-        binding.btnVehicleOnly.isEnabled = enabled
         binding.btnModeGpsBull.isEnabled = enabled
         binding.btnModeTraxSmart.isEnabled = enabled
         binding.btnTraxFetchVentel.isEnabled = !traxLookupInFlight
@@ -3386,12 +3665,13 @@ class MainActivity : AppCompatActivity() {
         binding.btnAutoLoginTrax.isEnabled = enabled
         binding.btnBrowserLoginBull.isEnabled = enabled
         binding.btnBrowserLoginTrax.isEnabled = enabled
+        binding.btnVerifyProfiles.isEnabled = enabled
     }
 
     private fun getAppVersionName(): String {
         return runCatching {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "3.5.0"
-        }.getOrDefault("3.5.0")
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "3.6.0"
+        }.getOrDefault("3.6.0")
     }
 
     private fun checkForUpdatesAutomatically() {

@@ -146,6 +146,16 @@
                                 android:textStyle="bold" />
 
                             <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btnVerifyProfiles"
+                                style="@style/Widget.Material3.Button.TextButton"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:minWidth="0dp"
+                                android:paddingHorizontal="8dp"
+                                android:text="Verify"
+                                android:textSize="12sp" />
+
+                            <com.google.android.material.button.MaterialButton
                                 android:id="@+id/btnOpenLoginBrowser"
                                 style="@style/Widget.Material3.Button.OutlinedButton"
                                 android:layout_width="wrap_content"
@@ -574,14 +584,6 @@
                     android:layout_height="52dp"
                     android:text="Start Device → Vehicle Workflow"
                     android:textSize="15sp" />
-
-                <com.google.android.material.button.MaterialButton
-                    android:id="@+id/btnVehicleOnly"
-                    style="@style/Widget.Material3.Button.OutlinedButton"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="8dp"
-                    android:text="Add Vehicle Only (Manual Reg + IMEI)" />
 
                 <TextView
                     android:id="@+id/tvLastStatus"

@@ -50,11 +50,53 @@ data class PortalSubmitResult(
     }
 }
 
+enum class DetectedPortalProfile {
+    GPSBULL,
+    TRAXSMART,
+    CONFLICT,
+    UNKNOWN
+}
+
+data class PortalProfileIdentity(
+    val detectedProfile: DetectedPortalProfile = DetectedPortalProfile.UNKNOWN,
+    val bannerUser: String = "",
+    val agencyName: String = "",
+    val availableModels: Map<String, String> = emptyMap(),
+    val verifiedAtMs: Long = 0L
+) {
+    val displayName: String
+        get() = bannerUser.ifBlank { agencyName }.ifBlank {
+            when (detectedProfile) {
+                DetectedPortalProfile.GPSBULL -> "GPSBull"
+                DetectedPortalProfile.TRAXSMART -> "TraxSmart"
+                DetectedPortalProfile.CONFLICT -> "Conflict"
+                DetectedPortalProfile.UNKNOWN -> "Unverified"
+            }
+        }
+}
+
+enum class ProfileRouteKind {
+    PROCEED_CURRENT,
+    AUTO_SWITCH_TO_OTHER_SLOT,
+    SHOW_MISMATCH_DIALOG,
+    REQUIRE_LOGIN_FOR_TARGET,
+    BLOCK_UNVERIFIED
+}
+
+data class ProfileRouteDecision(
+    val kind: ProfileRouteKind,
+    val targetMode: String,
+    val detectedName: String = "",
+    val message: String = ""
+)
+
 data class PortalAccountModelCheck(
     val ok: Boolean,
     val matches: Boolean,
     val sessionExpired: Boolean = false,
     val accountUser: String = "",
+    val agencyName: String = "",
+    val detectedProfile: DetectedPortalProfile = DetectedPortalProfile.UNKNOWN,
     val availableModels: Map<String, String> = emptyMap(),
     val message: String = ""
 )
@@ -79,6 +121,8 @@ object CgmPortalClient {
         var cachedDepotMap: Map<String, Pair<String, String>> = emptyMap()
         var cachedAccountModels: Map<String, String> = emptyMap()
         var cachedAccountUser: String = ""
+        var cachedAgencyName: String = ""
+        var cachedIdentity: PortalProfileIdentity? = null
     }
 
     private val sessionStates = ConcurrentHashMap<String, SessionState>()
@@ -126,11 +170,19 @@ object CgmPortalClient {
             s.cachedDepotMap = emptyMap()
             s.cachedAccountModels = emptyMap()
             s.cachedAccountUser = ""
+            s.cachedAgencyName = ""
+            s.cachedIdentity = null
             s.inMemorySessionCookies.clear()
         }
     }
 
-    fun cacheAccountModels(models: Map<String, String>, accountUser: String = "", mode: String = MODE_GPSBULL) {
+    fun cacheAccountModels(
+        models: Map<String, String>,
+        accountUser: String = "",
+        mode: String = MODE_GPSBULL,
+        agencyName: String = "",
+        identity: PortalProfileIdentity? = null
+    ) {
         synchronized(sessionLock) {
             val s = stateFor(mode)
             if (models.isNotEmpty()) {
@@ -139,7 +191,17 @@ object CgmPortalClient {
             if (accountUser.isNotBlank()) {
                 s.cachedAccountUser = accountUser.trim()
             }
+            if (agencyName.isNotBlank()) {
+                s.cachedAgencyName = agencyName.trim()
+            }
+            if (identity != null) {
+                s.cachedIdentity = identity
+            }
         }
+    }
+
+    fun getCachedIdentityOrNull(mode: String = MODE_GPSBULL): PortalProfileIdentity? = synchronized(sessionLock) {
+        stateFor(mode).cachedIdentity
     }
 
     fun cacheAccountModelsFromJsonArray(
@@ -802,45 +864,256 @@ object CgmPortalClient {
         return map
     }
 
+    internal fun extractAgencyNameFromHtml(html: String): String {
+        if (html.isBlank()) return ""
+        val unescaped = html
+            .replace("\\u003c", "<")
+            .replace("\\u003C", "<")
+            .replace("\\u003e", ">")
+            .replace("\\u003E", ">")
+            .replace("\\u0022", "\"")
+            .replace("\\u0027", "'")
+            .replace("\\\"", "\"")
+            .replace("\\/", "/")
+        val regex = Regex(
+            """Agency\s+Name\s*</div>\s*<div[^>]*nk-readonly[^>]*>(.*?)</div>""",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+        )
+        val raw = regex.find(unescaped)?.groupValues?.get(1).orEmpty()
+        if (raw.isBlank()) return ""
+        val clean = raw
+            .replace(Regex("<[^>]+>"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        return if (clean.length in 1..80 && !clean.equals("null", ignoreCase = true)) clean else ""
+    }
+
+    private fun normalizeIdentityLabel(s: String): String =
+        s.trim().lowercase(Locale.US).replace(Regex("\\s+"), " ")
+
+    internal fun classifyAccountIdentity(
+        models: Map<String, String>,
+        bannerUser: String,
+        agencyName: String,
+        expectedBullUser: String = "Proprietorship",
+        expectedTraxUser: String = "Sparkle",
+        verifiedAtMs: Long = System.currentTimeMillis()
+    ): PortalProfileIdentity {
+        val cleanBanner = bannerUser.trim()
+        val cleanAgency = agencyName.trim()
+        val bullNames = buildSet {
+            add("proprietorship")
+            val norm = normalizeIdentityLabel(expectedBullUser)
+            if (norm.isNotEmpty()) add(norm)
+        }
+        val traxNames = buildSet {
+            add("sparkle")
+            val norm = normalizeIdentityLabel(expectedTraxUser)
+            if (norm.isNotEmpty()) add(norm)
+        }
+
+        val normBanner = normalizeIdentityLabel(cleanBanner)
+        val normAgency = normalizeIdentityLabel(cleanAgency)
+        val bannerMatchesBull = normBanner.isNotEmpty() && normBanner in bullNames
+        val bannerMatchesTrax = normBanner.isNotEmpty() && normBanner in traxNames
+        val agencyMatchesBull = normAgency.isNotEmpty() && normAgency in bullNames
+        val agencyMatchesTrax = normAgency.isNotEmpty() && normAgency in traxNames
+
+        val hasUnknownBanner = normBanner.isNotEmpty() && !bannerMatchesBull && !bannerMatchesTrax
+        val hasUnknownAgency = normAgency.isNotEmpty() && !agencyMatchesBull && !agencyMatchesTrax
+
+        val hasBullModel = models.containsKey("102")
+        val hasTraxModel = models.containsKey("129")
+
+        val saysBull = bannerMatchesBull || agencyMatchesBull || hasBullModel
+        val saysTrax = bannerMatchesTrax || agencyMatchesTrax || hasTraxModel
+
+        val detected = when {
+            saysBull && saysTrax -> DetectedPortalProfile.CONFLICT
+            hasUnknownBanner || hasUnknownAgency -> DetectedPortalProfile.CONFLICT
+            hasBullModel || bannerMatchesBull || agencyMatchesBull -> DetectedPortalProfile.GPSBULL
+            hasTraxModel || bannerMatchesTrax || agencyMatchesTrax -> DetectedPortalProfile.TRAXSMART
+            else -> DetectedPortalProfile.UNKNOWN
+        }
+        return PortalProfileIdentity(
+            detectedProfile = detected,
+            bannerUser = cleanBanner,
+            agencyName = cleanAgency,
+            availableModels = LinkedHashMap(models),
+            verifiedAtMs = verifiedAtMs
+        )
+    }
+
+    internal fun decideProfileRoute(
+        requiredMode: String,
+        targetSlotLoggedIn: Boolean,
+        targetSlotIdentity: PortalProfileIdentity?,
+        otherSlotLoggedIn: Boolean,
+        otherSlotIdentity: PortalProfileIdentity?,
+        expectedBullUser: String = "Proprietorship",
+        expectedTraxUser: String = "Sparkle"
+    ): ProfileRouteDecision {
+        val normTarget = normalizeMode(requiredMode)
+        val normOther = if (normTarget == MODE_TRAXSMART) MODE_GPSBULL else MODE_TRAXSMART
+        val expectedProfile = if (normTarget == MODE_TRAXSMART) DetectedPortalProfile.TRAXSMART else DetectedPortalProfile.GPSBULL
+        val expectedLabel = if (normTarget == MODE_TRAXSMART) "TraxSmart" else "GPSBull"
+        val expectedName = if (normTarget == MODE_TRAXSMART) {
+            expectedTraxUser.ifBlank { "Sparkle" }
+        } else {
+            expectedBullUser.ifBlank { "Proprietorship" }
+        }
+        val expectedModelDesc = if (normTarget == MODE_TRAXSMART) "TSINDIA140-4G (129)" else "GPSBULL-4G (102)"
+
+        if (targetSlotLoggedIn && targetSlotIdentity != null) {
+            if (targetSlotIdentity.detectedProfile == expectedProfile) {
+                return ProfileRouteDecision(
+                    kind = ProfileRouteKind.PROCEED_CURRENT,
+                    targetMode = normTarget,
+                    detectedName = targetSlotIdentity.displayName
+                )
+            }
+            val detected = targetSlotIdentity.detectedProfile
+            val hasIdentityText = targetSlotIdentity.bannerUser.isNotBlank() ||
+                targetSlotIdentity.agencyName.isNotBlank() ||
+                targetSlotIdentity.availableModels.isNotEmpty()
+            if (detected == DetectedPortalProfile.CONFLICT ||
+                (detected != DetectedPortalProfile.UNKNOWN) ||
+                hasIdentityText
+            ) {
+                val foundModels = targetSlotIdentity.availableModels.entries
+                    .joinToString(", ") { (id, name) -> "$name ($id)" }
+                    .ifBlank { "Unknown" }
+                val actualLabel = targetSlotIdentity.displayName
+                val detail = buildString {
+                    append("You started a $expectedLabel workflow, which MUST run on the $expectedName profile ($expectedModelDesc).\n\n")
+                    append("Currently logged in ($expectedLabel slot): $actualLabel\n")
+                    if (targetSlotIdentity.agencyName.isNotBlank()) {
+                        append("Agency Name: ${targetSlotIdentity.agencyName}\n")
+                    }
+                    append("Available Models: $foundModels\n\n")
+                    append("Nothing was submitted. Tap \"Re-Login as $expectedName\" to clear ONLY this slot's session and sign in with $expectedName.")
+                }
+                return ProfileRouteDecision(
+                    kind = ProfileRouteKind.SHOW_MISMATCH_DIALOG,
+                    targetMode = normTarget,
+                    detectedName = actualLabel,
+                    message = detail
+                )
+            }
+            return ProfileRouteDecision(
+                kind = ProfileRouteKind.BLOCK_UNVERIFIED,
+                targetMode = normTarget,
+                message = "Could not verify the active CGM portal profile for $expectedLabel ($expectedName). Nothing was submitted — please check your network or open Portal Browser and retry."
+            )
+        }
+
+        if (!targetSlotLoggedIn && otherSlotLoggedIn && otherSlotIdentity?.detectedProfile == expectedProfile) {
+            return ProfileRouteDecision(
+                kind = ProfileRouteKind.AUTO_SWITCH_TO_OTHER_SLOT,
+                targetMode = normOther,
+                detectedName = otherSlotIdentity.displayName
+            )
+        }
+
+        if (!targetSlotLoggedIn) {
+            return ProfileRouteDecision(
+                kind = ProfileRouteKind.REQUIRE_LOGIN_FOR_TARGET,
+                targetMode = normTarget,
+                message = "Please log into $expectedLabel ($expectedName) first."
+            )
+        }
+
+        return ProfileRouteDecision(
+            kind = ProfileRouteKind.BLOCK_UNVERIFIED,
+            targetMode = normTarget,
+            message = "Could not verify the active CGM portal profile for $expectedLabel ($expectedName). Nothing was submitted — please check your network or open Portal Browser and retry."
+        )
+    }
+
     internal fun evaluateAccountModelMatch(
         expectedModelValue: String,
         expectedModelName: String,
         availableModels: Map<String, String>,
-        accountUser: String = ""
+        accountUser: String = "",
+        agencyName: String = "",
+        expectedUser: String = "",
+        otherExpectedUser: String = "",
+        failClosedWhenUnknown: Boolean = false
     ): PortalAccountModelCheck {
+        val expectedBull = if (expectedModelValue == "102") expectedUser else otherExpectedUser
+        val expectedTrax = if (expectedModelValue == "129") expectedUser else otherExpectedUser
+        val identity = classifyAccountIdentity(
+            models = availableModels,
+            bannerUser = accountUser,
+            agencyName = agencyName,
+            expectedBullUser = expectedBull.ifBlank { "Proprietorship" },
+            expectedTraxUser = expectedTrax.ifBlank { "Sparkle" }
+        )
+        val requiredProfile = when (expectedModelValue) {
+            "129" -> DetectedPortalProfile.TRAXSMART
+            "102" -> DetectedPortalProfile.GPSBULL
+            else -> DetectedPortalProfile.UNKNOWN
+        }
+        val displayUser = accountUser.ifBlank { agencyName }
+
         if (availableModels.isEmpty()) {
+            if (!failClosedWhenUnknown) {
+                return PortalAccountModelCheck(
+                    ok = true,
+                    matches = true,
+                    accountUser = displayUser,
+                    agencyName = agencyName,
+                    detectedProfile = identity.detectedProfile,
+                    availableModels = emptyMap()
+                )
+            }
+            val msg = "Could not verify which CGM portal profile is active (device model list could not be read).\n\nNothing was submitted. Please retry or open Portal Browser."
             return PortalAccountModelCheck(
                 ok = true,
-                matches = true,
-                accountUser = accountUser,
-                availableModels = emptyMap()
+                matches = false,
+                accountUser = displayUser,
+                agencyName = agencyName,
+                detectedProfile = identity.detectedProfile,
+                availableModels = emptyMap(),
+                message = msg
             )
         }
-        val matches = availableModels.containsKey(expectedModelValue)
-        if (matches) {
+
+        val modelMatches = availableModels.containsKey(expectedModelValue)
+        val identityConflict = requiredProfile != DetectedPortalProfile.UNKNOWN &&
+            identity.detectedProfile != requiredProfile
+        if (modelMatches && !identityConflict) {
             return PortalAccountModelCheck(
                 ok = true,
                 matches = true,
-                accountUser = accountUser,
+                accountUser = displayUser,
+                agencyName = agencyName,
+                detectedProfile = identity.detectedProfile,
                 availableModels = availableModels
             )
         }
         val foundDesc = availableModels.entries.joinToString(", ") { (id, name) -> "$name ($id)" }
-        val userPart = if (accountUser.isNotBlank()) "Logged-in ID: $accountUser\n" else ""
+        val userPart = if (displayUser.isNotBlank()) "Logged-in ID: $displayUser\n" else ""
+        val agencyPart = if (agencyName.isNotBlank() && !agencyName.equals(displayUser, ignoreCase = true)) "Agency Name: $agencyName\n" else ""
+        val displayLower = "$accountUser $agencyName".lowercase(Locale.US)
         val hint = when {
-            expectedModelValue == "129" && availableModels.containsKey("102") ->
+            expectedModelValue == "129" && (availableModels.containsKey("102") || identity.detectedProfile == DetectedPortalProfile.GPSBULL || displayLower.contains("proprietorship")) ->
                 "You selected TraxSmart mode, but the portal is currently logged into a GPSBull ID!"
-            expectedModelValue == "102" && availableModels.containsKey("129") ->
+            expectedModelValue == "102" && (availableModels.containsKey("129") || identity.detectedProfile == DetectedPortalProfile.TRAXSMART || displayLower.contains("sparkle")) ->
                 "You selected GPSBull mode, but the portal is currently logged into a TraxSmart ID!"
+            identity.detectedProfile == DetectedPortalProfile.CONFLICT ->
+                "Portal profile mismatch detected for $expectedModelName ($expectedModelValue)!"
             else ->
                 "The logged-in CGM portal ID does not support $expectedModelName ($expectedModelValue)."
         }
         return PortalAccountModelCheck(
             ok = true,
             matches = false,
-            accountUser = accountUser,
+            accountUser = displayUser,
+            agencyName = agencyName,
+            detectedProfile = identity.detectedProfile,
             availableModels = availableModels,
-            message = "$hint\n\n${userPart}Required Model: $expectedModelName ($expectedModelValue)\nAvailable in this ID: $foundDesc\n\nNothing was submitted. Switch mode or log in with the correct CGM ID in Portal Browser."
+            message = "$hint\n\n${userPart}${agencyPart}Required Model: $expectedModelName ($expectedModelValue)\nAvailable in this ID: $foundDesc\n\nNothing was submitted. Switch mode or log in with the correct CGM ID in Portal Browser."
         )
     }
 

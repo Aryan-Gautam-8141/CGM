@@ -11,8 +11,8 @@ android {
         applicationId = "com.ddr.cgmautomation"
         minSdk = 26
         targetSdk = 35
-        versionCode = 31
-        versionName = "3.5.0"
+        versionCode = 32
+        versionName = "3.6.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")

@@ -2,7 +2,9 @@ package com.ddr.cgmautomation
 
 import com.ddr.cgmautomation.browser.PortalScripts
 import com.ddr.cgmautomation.network.CgmPortalClient
+import com.ddr.cgmautomation.network.DetectedPortalProfile
 import com.ddr.cgmautomation.network.PortalSubmitResult
+import com.ddr.cgmautomation.network.ProfileRouteKind
 import com.ddr.cgmautomation.network.VentelClient
 import com.ddr.cgmautomation.network.VentelTokenCache
 import com.ddr.cgmautomation.parser.GpsBullParser
@@ -534,5 +536,135 @@ class TraxSmartVentelTest {
         // Cleanup
         CgmPortalClient.clearSessionCaches(CgmPortalClient.MODE_TRAXSMART)
         assertNull(CgmPortalClient.getCachedAccountModelsOrNull(CgmPortalClient.MODE_TRAXSMART))
+    }
+
+    @Test
+    fun detectsPortalIdentityFromBannerAgencyAndModelsAndRoutesStrictly() {
+        // 1. Escaped Kendo Device Master template extracts Agency Name accurately
+        val escapedTraxTemplate = """template:"<div class=\"editor-label\">   Agency Name   </div><div class=\"editor-field nk-readonly\">   Sparkle   </div>""""
+        assertEquals("Sparkle", CgmPortalClient.extractAgencyNameFromHtml(escapedTraxTemplate))
+        val plainBullTemplate = """<div class="editor-label">Agency Name</div><div class="editor-field nk-readonly">Proprietorship</div>"""
+        assertEquals("Proprietorship", CgmPortalClient.extractAgencyNameFromHtml(plainBullTemplate))
+
+        // 2. checkLoginStateJs uses live CGM banner selector (Change password link)
+        val checkJs = PortalScripts.checkLoginStateJs()
+        assertTrue(checkJs.contains("""a[title*="Change password"]"""))
+        assertTrue(checkJs.contains("accountUser"))
+
+        // 3. classifyAccountIdentity combinations
+        val bullId = CgmPortalClient.classifyAccountIdentity(
+            models = mapOf("102" to "GPSBULL-4G"),
+            bannerUser = "Proprietorship",
+            agencyName = "Proprietorship"
+        )
+        assertEquals(DetectedPortalProfile.GPSBULL, bullId.detectedProfile)
+
+        val traxId = CgmPortalClient.classifyAccountIdentity(
+            models = mapOf("129" to "TSINDIA140-4G"),
+            bannerUser = "Sparkle",
+            agencyName = "Sparkle"
+        )
+        assertEquals(DetectedPortalProfile.TRAXSMART, traxId.detectedProfile)
+
+        // Conflicting model vs banner/agency must classify as CONFLICT
+        val conflictId = CgmPortalClient.classifyAccountIdentity(
+            models = mapOf("102" to "GPSBULL-4G"),
+            bannerUser = "Sparkle",
+            agencyName = "Sparkle"
+        )
+        assertEquals(DetectedPortalProfile.CONFLICT, conflictId.detectedProfile)
+
+        // Unknown third agency sharing model 102 must also classify as CONFLICT
+        val thirdPartyId = CgmPortalClient.classifyAccountIdentity(
+            models = mapOf("102" to "GPSBULL-4G"),
+            bannerUser = "OtherVendor",
+            agencyName = "OtherVendor"
+        )
+        assertEquals(DetectedPortalProfile.CONFLICT, thirdPartyId.detectedProfile)
+
+        // Empty signals -> UNKNOWN
+        val unknownId = CgmPortalClient.classifyAccountIdentity(emptyMap(), "", "")
+        assertEquals(DetectedPortalProfile.UNKNOWN, unknownId.detectedProfile)
+
+        // 4. Fail-closed evaluateAccountModelMatch blocks empty/unknown & conflicting agency
+        val failClosed = CgmPortalClient.evaluateAccountModelMatch(
+            expectedModelValue = "102",
+            expectedModelName = "GPSBULL-4G",
+            availableModels = emptyMap(),
+            failClosedWhenUnknown = true
+        )
+        assertFalse(failClosed.matches)
+        assertTrue(failClosed.message.contains("Nothing was submitted"))
+
+        val wrongAgency = CgmPortalClient.evaluateAccountModelMatch(
+            expectedModelValue = "102",
+            expectedModelName = "GPSBULL-4G",
+            availableModels = mapOf("102" to "GPSBULL-4G"),
+            accountUser = "Sparkle",
+            agencyName = "Sparkle",
+            expectedUser = "Proprietorship",
+            otherExpectedUser = "Sparkle",
+            failClosedWhenUnknown = true
+        )
+        assertFalse(wrongAgency.matches)
+        assertTrue(wrongAgency.message.contains("TraxSmart"))
+
+        // 5. decideProfileRoute enforces strict Proprietorship / Sparkle routing
+        assertEquals(
+            ProfileRouteKind.PROCEED_CURRENT,
+            CgmPortalClient.decideProfileRoute(
+                CgmPortalClient.MODE_GPSBULL,
+                targetSlotLoggedIn = true,
+                targetSlotIdentity = bullId,
+                otherSlotLoggedIn = false,
+                otherSlotIdentity = null
+            ).kind
+        )
+        // Bull slot accidentally logged into Sparkle -> Option A mismatch dialog!
+        val mismatchRoute = CgmPortalClient.decideProfileRoute(
+            CgmPortalClient.MODE_GPSBULL,
+            targetSlotLoggedIn = true,
+            targetSlotIdentity = traxId,
+            otherSlotLoggedIn = false,
+            otherSlotIdentity = null
+        )
+        assertEquals(ProfileRouteKind.SHOW_MISMATCH_DIALOG, mismatchRoute.kind)
+        assertTrue(mismatchRoute.message.contains("Re-Login as Proprietorship"))
+
+        // Target slot logged out, OTHER slot already holds verified Sparkle -> auto-switch
+        assertEquals(
+            ProfileRouteKind.AUTO_SWITCH_TO_OTHER_SLOT,
+            CgmPortalClient.decideProfileRoute(
+                CgmPortalClient.MODE_TRAXSMART,
+                targetSlotLoggedIn = false,
+                targetSlotIdentity = null,
+                otherSlotLoggedIn = true,
+                otherSlotIdentity = traxId
+            ).kind
+        )
+
+        // Target slot logged out, other slot holds Bull -> require TraxSmart login (never submit into Bull!)
+        assertEquals(
+            ProfileRouteKind.REQUIRE_LOGIN_FOR_TARGET,
+            CgmPortalClient.decideProfileRoute(
+                CgmPortalClient.MODE_TRAXSMART,
+                targetSlotLoggedIn = false,
+                targetSlotIdentity = null,
+                otherSlotLoggedIn = true,
+                otherSlotIdentity = bullId
+            ).kind
+        )
+
+        // Target slot logged in, identity unknown -> fail-closed BLOCK_UNVERIFIED
+        assertEquals(
+            ProfileRouteKind.BLOCK_UNVERIFIED,
+            CgmPortalClient.decideProfileRoute(
+                CgmPortalClient.MODE_GPSBULL,
+                targetSlotLoggedIn = true,
+                targetSlotIdentity = unknownId,
+                otherSlotLoggedIn = false,
+                otherSlotIdentity = null
+            ).kind
+        )
     }
 }
