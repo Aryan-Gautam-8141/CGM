@@ -109,7 +109,9 @@ class AppPrefs(context: Context) {
             secretMemoryCache[key] = value
             prefs.edit().putString(key, encrypted).commit()
         } else {
+            // Never persist plaintext or leave stale ciphertext on disk if Keystore encryption fails.
             secretMemoryCache[key] = value
+            prefs.edit().remove(key).commit()
         }
     }
 
@@ -146,8 +148,8 @@ class AppPrefs(context: Context) {
         if (encrypted != null) {
             prefs.edit().putString(KEY_TOKEN_ENC, encrypted).remove(KEY_TOKEN_LEGACY).commit()
         } else {
-            // Never fall back to persisting credentials in plaintext; keep in memory only for this session.
-            prefs.edit().remove(KEY_TOKEN_LEGACY).commit()
+            // Never fall back to persisting credentials in plaintext or leave stale ciphertext on disk.
+            prefs.edit().remove(KEY_TOKEN_ENC).remove(KEY_TOKEN_LEGACY).commit()
         }
     }
 
@@ -229,60 +231,6 @@ class AppPrefs(context: Context) {
         prefs.edit().remove(KEY_AUDIT_LOGS).apply()
     }
 
-    fun setPendingLookupImei(imei: String, nowMs: Long = System.currentTimeMillis()) = synchronized(prefsLock) {
-        prefs.edit()
-            .putString(KEY_PENDING_LOOKUP_IMEI, imei.trim())
-            .putLong(KEY_PENDING_LOOKUP_AT, nowMs)
-            .apply()
-    }
-
-    fun getActivePendingLookupImei(nowMs: Long = System.currentTimeMillis()): String = synchronized(prefsLock) {
-        val imei = prefs.getString(KEY_PENDING_LOOKUP_IMEI, "").orEmpty().trim()
-        val at = prefs.getLong(KEY_PENDING_LOOKUP_AT, 0L)
-        if (imei.isEmpty() || at <= 0L || (nowMs - at) > PENDING_LOOKUP_TTL_MS) {
-            return@synchronized ""
-        }
-        imei
-    }
-
-    fun clearPendingLookupImei() = synchronized(prefsLock) {
-        prefs.edit().remove(KEY_PENDING_LOOKUP_IMEI).remove(KEY_PENDING_LOOKUP_AT).apply()
-    }
-
-    fun savePendingBotBlock(
-        rawBlock: String,
-        imei: String,
-        iccid: String,
-        capturedAtMs: Long,
-        sourceLabel: String = "WhatsApp Business"
-    ) = synchronized(prefsLock) {
-        prefs.edit()
-            .putString(KEY_BOT_RAW_BLOCK, rawBlock.take(50_000))
-            .putString(KEY_BOT_IMEI, imei.take(30))
-            .putString(KEY_BOT_ICCID, iccid.take(30))
-            .putString(KEY_BOT_SOURCE, sourceLabel.take(40))
-            .putLong(KEY_BOT_CAPTURED_AT, capturedAtMs)
-            .apply()
-    }
-
-    fun consumePendingBotBlock(nowMs: Long = System.currentTimeMillis()): Triple<String, String, String>? = synchronized(prefsLock) {
-        val raw = prefs.getString(KEY_BOT_RAW_BLOCK, null)
-        val imei = prefs.getString(KEY_BOT_IMEI, "").orEmpty()
-        val source = prefs.getString(KEY_BOT_SOURCE, "WhatsApp Business").orEmpty().ifBlank { "WhatsApp Business" }
-        val at = prefs.getLong(KEY_BOT_CAPTURED_AT, 0L)
-        prefs.edit()
-            .remove(KEY_BOT_RAW_BLOCK)
-            .remove(KEY_BOT_IMEI)
-            .remove(KEY_BOT_ICCID)
-            .remove(KEY_BOT_SOURCE)
-            .remove(KEY_BOT_CAPTURED_AT)
-            .apply()
-        if (raw.isNullOrBlank() || at <= 0L || (nowMs - at) > BOT_CAPTURE_TTL_MS) {
-            return@synchronized null
-        }
-        Triple(raw, imei, source)
-    }
-
     private fun getLogsArray(): JSONArray {
         val raw = prefs.getString(KEY_AUDIT_LOGS, "[]") ?: "[]"
         return runCatching { JSONArray(raw) }.getOrElse { JSONArray() }
@@ -306,14 +254,5 @@ class AppPrefs(context: Context) {
         private const val KEY_PORTAL_USER_TRAX = "portal_user_trax"
         private const val KEY_PORTAL_PASS_TRAX = "portal_pass_trax_enc"
         private const val KEY_AUDIT_LOGS = "audit_logs"
-        private const val KEY_PENDING_LOOKUP_IMEI = "pending_lookup_imei"
-        private const val KEY_PENDING_LOOKUP_AT = "pending_lookup_at"
-        private const val KEY_BOT_RAW_BLOCK = "bot_raw_block"
-        private const val KEY_BOT_IMEI = "bot_imei"
-        private const val KEY_BOT_ICCID = "bot_iccid"
-        private const val KEY_BOT_SOURCE = "bot_source"
-        private const val KEY_BOT_CAPTURED_AT = "bot_captured_at"
-        private const val PENDING_LOOKUP_TTL_MS = 5L * 60L * 1000L
-        private const val BOT_CAPTURE_TTL_MS = 10L * 60L * 1000L
     }
 }

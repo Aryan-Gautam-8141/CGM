@@ -117,6 +117,7 @@ object CgmPortalClient {
     private val sessionLock = Any()
 
     private class SessionState {
+        val cmMutationLock = Any()
         val inMemorySessionCookies = LinkedHashMap<String, String>()
         var sessionEpoch: Long = 0L
         var cachedDepotMap: Map<String, Pair<String, String>> = emptyMap()
@@ -163,6 +164,8 @@ object CgmPortalClient {
             )
         )
     }
+
+    fun getCookieMutationLock(mode: String): Any = stateFor(mode).cmMutationLock
 
     fun clearSessionCaches(mode: String = MODE_GPSBULL) {
         synchronized(sessionLock) {
@@ -237,13 +240,14 @@ object CgmPortalClient {
         return out
     }
 
-    fun saveCookieSnapshot(mode: String, rawCookieHeaders: List<String>) {
+    fun saveCookieSnapshot(mode: String, rawCookieHeaders: List<String>, allowEmpty: Boolean = false) {
         synchronized(sessionLock) {
             val s = stateFor(mode)
             val merged = LinkedHashMap<String, String>()
             for (raw in rawCookieHeaders) {
                 mergeCookieString(merged, raw)
             }
+            if (!allowEmpty && merged.isEmpty()) return
             s.sessionEpoch += 1L
             s.inMemorySessionCookies.clear()
             s.inMemorySessionCookies.putAll(merged)
@@ -355,24 +359,38 @@ object CgmPortalClient {
         }
 
         if (cm == null) return
+        val cmLock = stateFor(mode).cmMutationLock
         val latch = CountDownLatch(setCookies.size)
-        for (sc in setCookies) {
-            val segments = sc.split(';')
-            val isRootPath = segments.drop(1).none {
-                it.trim().startsWith("path=", ignoreCase = true) &&
-                    it.trim().substringAfter('=').trim() != "/"
-            }
-            val accepted = runCatching {
-                cm.setCookie(urlStr, sc) { latch.countDown() }
-                if (isRootPath && urlStr != BASE_URL) {
-                    cm.setCookie(BASE_URL, sc, null)
+        var anyQueued = false
+        synchronized(cmLock) {
+            val stale = synchronized(sessionLock) { stateFor(mode).sessionEpoch != expectedEpoch }
+            if (stale) return
+            for (sc in setCookies) {
+                val segments = sc.split(';')
+                val isRootPath = segments.drop(1).none {
+                    it.trim().startsWith("path=", ignoreCase = true) &&
+                        it.trim().substringAfter('=').trim() != "/"
                 }
-                true
-            }.getOrDefault(false)
-            if (!accepted) latch.countDown()
+                val accepted = runCatching {
+                    cm.setCookie(urlStr, sc) { latch.countDown() }
+                    if (isRootPath && urlStr != BASE_URL) {
+                        cm.setCookie(BASE_URL, sc, null)
+                    }
+                    true
+                }.getOrDefault(false)
+                if (accepted) anyQueued = true else latch.countDown()
+            }
+            if (anyQueued) {
+                runCatching { cm.flush() }
+            }
         }
-        runCatching { latch.await(150L, TimeUnit.MILLISECONDS) }
-        runCatching { cm.flush() }
+        if (anyQueued) {
+            runCatching { latch.await(150L, TimeUnit.MILLISECONDS) }
+            val stillValid = synchronized(sessionLock) { stateFor(mode).sessionEpoch == expectedEpoch }
+            if (stillValid) {
+                synchronized(cmLock) { runCatching { cm.flush() } }
+            }
+        }
     }
 
     internal fun cookieNamesForDiagnostics(
@@ -612,11 +630,7 @@ object CgmPortalClient {
             }
             parseDepotMapFromResponse(res.body, mode)
         }.getOrElse { err ->
-            if (fallbackKnownDepots.isNotEmpty()) {
-                DepotMapResult(ok = true, depotMap = fallbackKnownDepots, fromFallback = true)
-            } else {
-                DepotMapResult(ok = false, error = err.message ?: "Failed to load districts")
-            }
+            DepotMapResult(ok = false, error = err.message ?: "Failed to load districts")
         }
     }
 
@@ -889,25 +903,30 @@ object CgmPortalClient {
         return map
     }
 
+    private fun decodeHtmlEntities(raw: String): String = raw
+        .replace("&amp;", "&")
+        .replace("&nbsp;", " ")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&quot;", "\"")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+
     internal fun extractAgencyNameFromHtml(html: String): String {
         if (html.isBlank()) return ""
-        val unescaped = html
-            .replace("\\u003c", "<")
-            .replace("\\u003C", "<")
-            .replace("\\u003e", ">")
-            .replace("\\u003E", ">")
-            .replace("\\u0022", "\"")
-            .replace("\\u0027", "'")
-            .replace("\\\"", "\"")
-            .replace("\\/", "/")
+        var unescaped = html
+        repeat(2) {
+            val next = unescapeJsTemplateStrings(unescaped)
+            if (next == unescaped) return@repeat
+            unescaped = next
+        }
         val regex = Regex(
             """Agency\s+Name\s*</div>\s*<div[^>]*nk-readonly[^>]*>(.*?)</div>""",
             setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
         )
         val raw = regex.find(unescaped)?.groupValues?.get(1).orEmpty()
         if (raw.isBlank()) return ""
-        val clean = raw
-            .replace(Regex("<[^>]+>"), " ")
+        val clean = decodeHtmlEntities(raw.replace(Regex("<[^>]+>"), " "))
             .replace(Regex("\\s+"), " ")
             .trim()
         return if (clean.length in 1..80 && !clean.equals("null", ignoreCase = true)) clean else ""
@@ -1147,18 +1166,20 @@ object CgmPortalClient {
         return if (pairs.isEmpty()) emptyMap() else buildLookupMap(pairs)
     }
 
-    private fun unescapeRazorKendoTemplate(raw: String): String = raw
+    private fun unescapeJsTemplateStrings(raw: String): String = raw
         .replace("\\u0022", "\"")
         .replace("\\u0027", "'")
         .replace("\\u003c", "<")
         .replace("\\u003C", "<")
         .replace("\\u003e", ">")
         .replace("\\u003E", ">")
+        .replace("\\\"", "\"")
+        .replace("\\/", "/")
+
+    private fun unescapeRazorKendoTemplate(raw: String): String = unescapeJsTemplateStrings(raw)
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
         .replace("&apos;", "'")
-        .replace("\\\"", "\"")
-        .replace("\\/", "/")
 
     private fun extractDropdownPairsFromHtml(
         html: String,
@@ -1167,14 +1188,21 @@ object CgmPortalClient {
     ): List<Pair<String, String>> {
         // 1. Try raw HTML/JS first (plain unescaped Kendo dropdown scripts).
         extractDropdownPairsFromCandidate(html, elementId, windowSize).takeIf { it.isNotEmpty() }?.let { return it }
-        // 2. Retry after unescaping JSON-embedded Razor/Kendo popup templates (up to 2 escaping layers),
-        //    which use e.g. jQuery(\"\\\\\\#ModelId\").kendoDropDownList({\"dataSource\":[{\"Text\":...}]}).
+        // 2. Retry after unescaping JS/JSON string escapes (preserving &quot; inside JSON text values).
         var candidate = html
         repeat(2) {
-            val next = unescapeRazorKendoTemplate(candidate)
+            val next = unescapeJsTemplateStrings(candidate)
             if (next == candidate) return@repeat
             candidate = next
             extractDropdownPairsFromCandidate(candidate, elementId, windowSize).takeIf { it.isNotEmpty() }?.let { return it }
+        }
+        // 3. Final pass for HTML-entity-encoded Razor attributes (&quot; / &#39; / &apos;).
+        var entityCandidate = candidate
+        repeat(2) {
+            val next = unescapeRazorKendoTemplate(entityCandidate)
+            if (next == entityCandidate) return@repeat
+            entityCandidate = next
+            extractDropdownPairsFromCandidate(entityCandidate, elementId, windowSize).takeIf { it.isNotEmpty() }?.let { return it }
         }
         return emptyList()
     }
@@ -1188,14 +1216,27 @@ object CgmPortalClient {
             """["']\\*#$elementId["']\s*\)\s*\.kendoDropDownList\s*\(""",
             RegexOption.IGNORE_CASE
         )
-        val match = widgetRegex.find(html)
-        val markerIdx = match?.range?.first
-            ?: html.indexOf("\"#$elementId\"").takeIf { it >= 0 }
-            ?: html.indexOf("'#$elementId'").takeIf { it >= 0 }
-            ?: html.indexOf("\\#$elementId").takeIf { it >= 0 }
-            ?: return emptyList()
+        val matches = widgetRegex.findAll(html).toList()
+        for (match in matches) {
+            val pairs = extractPairsAtWidgetOffset(html, match.range.first, match.range.last + 1, windowSize)
+            if (pairs.isNotEmpty()) return pairs
+        }
+        if (matches.isEmpty()) {
+            val fallbackIdx = html.indexOf("\"#$elementId\"").takeIf { it >= 0 }
+                ?: html.indexOf("'#$elementId'").takeIf { it >= 0 }
+                ?: html.indexOf("\\#$elementId").takeIf { it >= 0 }
+                ?: return emptyList()
+            return extractPairsAtWidgetOffset(html, fallbackIdx, fallbackIdx + elementId.length, windowSize)
+        }
+        return emptyList()
+    }
 
-        val bodyStart = (match?.range?.last?.plus(1)) ?: (markerIdx + elementId.length)
+    private fun extractPairsAtWidgetOffset(
+        html: String,
+        markerIdx: Int,
+        bodyStart: Int,
+        windowSize: Int
+    ): List<Pair<String, String>> {
         val maxEnd = minOf(html.length, markerIdx + windowSize)
         val nextWidgetIdx = if (bodyStart < maxEnd) html.indexOf(".kendoDropDownList(", startIndex = bodyStart) else -1
         val sliceEnd = if (nextWidgetIdx in bodyStart until maxEnd) nextWidgetIdx else maxEnd
@@ -1217,7 +1258,7 @@ object CgmPortalClient {
                         val arr = JSONArray(arrText)
                         for (i in 0 until arr.length()) {
                             val obj = arr.optJSONObject(i) ?: continue
-                            val t = obj.optNonNullString("Text")
+                            val t = decodeHtmlEntities(obj.optNonNullString("Text")).trim()
                             val v = obj.optNonNullValueString("Value")
                             if (t.isNotEmpty() && v.isNotEmpty()) {
                                 pairs.add(v to t)
@@ -1229,23 +1270,17 @@ object CgmPortalClient {
         }
 
         // Fallback regex strictly bounded to this widget's dataSource slice (never leaks into sibling dropdowns)
+        // Parses Text and Value independently inside each {...} object so extra fields like "Selected":false don't drop items.
         if (pairs.isEmpty() && dsSlice.isNotEmpty()) {
-            val textFirst = Regex("""\{[^{}]*?["']Text["']\s*:\s*["']([^"']+)["']\s*,\s*["']Value["']\s*:\s*["']?([^"',\}]+)["']?[^{}]*\}""")
-            textFirst.findAll(dsSlice).forEach { m ->
-                val t = m.groupValues[1].trim()
-                val v = m.groupValues[2].trim()
+            val objRegex = Regex("""\{[^{}]+\}""")
+            val textFieldRegex = Regex("""["']Text["']\s*:\s*["']([^"']+)["']""")
+            val valueFieldRegex = Regex("""["']Value["']\s*:\s*["']?([^"',\}\s]+)["']?""")
+            objRegex.findAll(dsSlice).forEach { om ->
+                val objText = om.value
+                val t = decodeHtmlEntities(textFieldRegex.find(objText)?.groupValues?.get(1).orEmpty()).trim()
+                val v = valueFieldRegex.find(objText)?.groupValues?.get(1).orEmpty().trim()
                 if (t.isNotEmpty() && v.isNotEmpty() && !t.equals("null", true) && !v.equals("null", true)) {
                     pairs.add(v to t)
-                }
-            }
-            if (pairs.isEmpty()) {
-                val valueFirst = Regex("""\{[^{}]*?["']Value["']\s*:\s*["']?([^"',\}]+)["']?\s*,\s*["']Text["']\s*:\s*["']([^"']+)["'][^{}]*\}""")
-                valueFirst.findAll(dsSlice).forEach { m ->
-                    val v = m.groupValues[1].trim()
-                    val t = m.groupValues[2].trim()
-                    if (t.isNotEmpty() && v.isNotEmpty() && !t.equals("null", true) && !v.equals("null", true)) {
-                        pairs.add(v to t)
-                    }
                 }
             }
         }

@@ -184,10 +184,12 @@ object TraxSmartParser {
         // 3. Labeled IMEI match (highest confidence)
         val labeledImeis = mutableListOf<String>()
         for (m in LABELED_IMEI.findAll(joined)) {
-            val cleanGroup = m.groupValues[1].split(Regex("\\s+(?=[A-Za-z]{2,})")).firstOrNull().orEmpty()
+            val firstPart = m.groupValues[1].split(Regex("\\s+(?=[A-Za-z]{2,})")).firstOrNull().orEmpty().trim()
+            val wsTokens = firstPart.split(Regex("\\s+")).filter { it.isNotEmpty() }
+            val cleanGroup = if (wsTokens.size > 1 && fixOcrDigits(wsTokens[0]).length in 14..16) wsTokens[0] else firstPart
             val digits = fixOcrDigits(cleanGroup)
-            if (digits.length in 7..22 && !digits.startsWith("0") && digits != bestIccid &&
-                (bestIccid.isEmpty() || (!bestIccid.contains(digits) && !digits.startsWith("8991")))
+            if (digits.length in 7..22 && !digits.startsWith("0") && !digits.startsWith("8991") &&
+                digits != bestIccid && (bestIccid.isEmpty() || !bestIccid.contains(digits))
             ) {
                 labeledImeis.add(digits)
             }

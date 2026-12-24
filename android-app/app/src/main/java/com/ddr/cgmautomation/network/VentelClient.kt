@@ -299,7 +299,15 @@ object VentelClient {
                         var lastErr = "SIM not found."
                         for (q in queries) {
                             if (matchRef.get() != null || Thread.currentThread().isInterrupted) break
-                            val res = lookupSingleAccount(account, tokenStore, q, iccid, imei, activeConns)
+                            val res = lookupSingleAccount(
+                                account = account,
+                                tokenStore = tokenStore,
+                                query = q,
+                                originalIccid = iccid,
+                                originalImei = imei,
+                                activeConns = activeConns,
+                                isCancelled = { matchRef.get() != null || Thread.currentThread().isInterrupted }
+                            )
                             if (res.ok) {
                                 found = res
                                 break
@@ -347,7 +355,8 @@ object VentelClient {
     private data class AuthResult(
         val token: String? = null,
         val error: String = "",
-        val fatal: Boolean = true
+        val fatal: Boolean = true,
+        val shouldLogin: Boolean = false
     )
 
     private fun lookupSingleAccount(
@@ -356,9 +365,10 @@ object VentelClient {
         query: String,
         originalIccid: String,
         originalImei: String,
-        activeConns: MutableSet<HttpURLConnection>
+        activeConns: MutableSet<HttpURLConnection>,
+        isCancelled: () -> Boolean = { false }
     ): VentelSimLookupResult {
-        var auth = ensureAccessToken(account, tokenStore, forceRefresh = false, failedAccessToken = null, activeConns = activeConns)
+        var auth = ensureAccessToken(account, tokenStore, forceRefresh = false, failedAccessToken = null, activeConns = activeConns, isCancelled = isCancelled)
         var token = auth.token
             ?: return VentelSimLookupResult(
                 ok = false,
@@ -377,8 +387,8 @@ object VentelClient {
                     fatalForAccount = true
                 )
             }
-        if (res.code == 401) {
-            auth = ensureAccessToken(account, tokenStore, forceRefresh = true, failedAccessToken = token, activeConns = activeConns)
+        if (res.code == 401 && !isCancelled()) {
+            auth = ensureAccessToken(account, tokenStore, forceRefresh = true, failedAccessToken = token, activeConns = activeConns, isCancelled = isCancelled)
             token = auth.token
                 ?: return VentelSimLookupResult(
                     ok = false,
@@ -413,10 +423,12 @@ object VentelClient {
         tokenStore: VentelTokenStore,
         forceRefresh: Boolean,
         failedAccessToken: String?,
-        activeConns: MutableSet<HttpURLConnection>
+        activeConns: MutableSet<HttpURLConnection>,
+        isCancelled: () -> Boolean = { false }
     ): AuthResult {
         val lock = slotLocks.computeIfAbsent(account.slot) { Any() }
         synchronized(lock) {
+            if (isCancelled()) return AuthResult(error = "Cancelled")
             val cached = tokenStore.loadTokens(account.slot)
             if (cached.isAccessValid()) {
                 val canReuse = !forceRefresh || (failedAccessToken != null && cached.accessToken != failedAccessToken)
@@ -426,8 +438,9 @@ object VentelClient {
             }
             if (cached.isRefreshValid()) {
                 val refreshed = refreshAccessToken(account.slot, cached, tokenStore, activeConns)
-                if (refreshed.token != null) return refreshed
+                if (refreshed.token != null || !refreshed.shouldLogin || isCancelled()) return refreshed
             }
+            if (isCancelled()) return AuthResult(error = "Cancelled")
             return loginAndCache(account, tokenStore, activeConns)
         }
     }
@@ -441,26 +454,30 @@ object VentelClient {
         val payload = JSONObject().put("refreshToken", cached.refreshToken).toString()
         val res = ventelHttp(REFRESH_URL, "POST", payload, bearerToken = null, activeConns = activeConns)
         if (res.code !in 200..299) {
-            if (res.code == 401 || res.code == 403) {
+            val isAuthReject = res.code == 401 || res.code == 403
+            if (isAuthReject) {
                 tokenStore.clearTokens(slot)
             }
-            return@runCatching AuthResult(error = "Refresh HTTP ${res.code}")
+            return@runCatching AuthResult(error = "Refresh HTTP ${res.code}", shouldLogin = isAuthReject)
         }
         val rootObj = runCatching { JSONObject(res.body) }.getOrNull()
         if (rootObj != null && !rootObj.optBoolean("success", true)) {
             tokenStore.clearTokens(slot)
             val msg = rootObj.optNonNullString("message").ifEmpty { "Refresh rejected." }
-            return@runCatching AuthResult(error = "Refresh failed (${msg.take(80)})")
+            return@runCatching AuthResult(error = "Refresh failed (${msg.take(80)})", shouldLogin = true)
         }
         val cache = parseTokenBundle(
             res.body,
             fallbackRefresh = cached.refreshToken,
             fallbackRefreshExpiresAtMs = cached.refreshExpiresAtMs
-        ) ?: return@runCatching AuthResult(error = "Refresh response missing token (${describeTokenStructureKeys(res.body)})")
+        ) ?: return@runCatching AuthResult(
+            error = "Refresh response missing token (${describeTokenStructureKeys(res.body)})",
+            shouldLogin = true
+        )
         tokenStore.saveTokens(slot, cache)
         AuthResult(token = cache.accessToken)
     }.getOrElse { err ->
-        AuthResult(error = err.message ?: "Refresh error")
+        AuthResult(error = err.message ?: "Refresh error", shouldLogin = false)
     }
 
     private fun loginAndCache(

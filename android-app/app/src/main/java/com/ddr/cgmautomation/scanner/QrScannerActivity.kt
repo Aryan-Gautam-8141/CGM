@@ -133,6 +133,7 @@ class QrScannerActivity : AppCompatActivity() {
     private val accumulator = LiveScanAccumulator()
     private val frameBusy = AtomicBoolean(false)
     private val finished = AtomicBoolean(false)
+    private val clientsClosed = AtomicBoolean(false)
     private val inFlightFrames = AtomicInteger(0)
     private val analysisExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "trax-live-scan").apply { isDaemon = true }
@@ -140,7 +141,9 @@ class QrScannerActivity : AppCompatActivity() {
 
     private var cameraProvider: ProcessCameraProvider? = null
     private var activeCamera: Camera? = null
+    @Volatile
     private var barcodeScanner: BarcodeScanner? = null
+    @Volatile
     private var textRecognizer: TextRecognizer? = null
     private var torchEnabled = false
     private var zoomed2x = false
@@ -292,7 +295,7 @@ class QrScannerActivity : AppCompatActivity() {
     }
 
     private fun closeClientsIfIdle() {
-        if (inFlightFrames.get() > 0) return
+        if (inFlightFrames.get() > 0 || !clientsClosed.compareAndSet(false, true)) return
         val bs = barcodeScanner
         val tr = textRecognizer
         barcodeScanner = null
@@ -303,11 +306,15 @@ class QrScannerActivity : AppCompatActivity() {
 
     @OptIn(ExperimentalGetImage::class)
     private fun analyzeFrame(imageProxy: ImageProxy) {
-        if (finished.get() || !frameBusy.compareAndSet(false, true)) {
+        // Increment before checking finished so onDestroy cannot close ML Kit clients mid-dispatch.
+        inFlightFrames.incrementAndGet()
+        if (finished.get() || clientsClosed.get() || !frameBusy.compareAndSet(false, true)) {
             runCatching { imageProxy.close() }
+            if (inFlightFrames.decrementAndGet() <= 0 && finished.get()) {
+                closeClientsIfIdle()
+            }
             return
         }
-        inFlightFrames.incrementAndGet()
         try {
             val mediaImage = imageProxy.image
             val scanner = barcodeScanner

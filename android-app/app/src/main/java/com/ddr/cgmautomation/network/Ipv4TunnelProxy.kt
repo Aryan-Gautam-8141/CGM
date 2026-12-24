@@ -205,10 +205,13 @@ object Ipv4TunnelProxy {
 
     private fun handleClient(client: Socket) {
         var upstream: Socket? = null
+        var established = false
+        var clientOutRef: OutputStream? = null
         try {
             client.soTimeout = 30_000
             val clientIn = BufferedInputStream(client.getInputStream())
             val clientOut = BufferedOutputStream(client.getOutputStream())
+            clientOutRef = clientOut
             val headerBytes = readHeaderBlock(clientIn) ?: return
             val headerText = String(headerBytes, Charsets.ISO_8859_1)
             val requestLine = headerText.substringBefore("\r\n")
@@ -230,6 +233,10 @@ object Ipv4TunnelProxy {
                 sendSimpleResponse(clientOut, "403 Forbidden")
                 return
             }
+            if (serverSocket == null) {
+                sendSimpleResponse(clientOut, "503 Service Unavailable")
+                return
+            }
 
             val up = Socket()
             upstream = up
@@ -239,8 +246,12 @@ object Ipv4TunnelProxy {
             up.soTimeout = 120_000
 
             sendSimpleResponse(clientOut, "200 Connection Established")
+            established = true
             pumpBidirectional(client, clientIn, clientOut, up, up.getInputStream(), up.getOutputStream())
         } catch (_: Throwable) {
+            if (!established) {
+                clientOutRef?.let { sendSimpleResponse(it, "502 Bad Gateway") }
+            }
         } finally {
             upstream?.let {
                 activeSockets.remove(it)

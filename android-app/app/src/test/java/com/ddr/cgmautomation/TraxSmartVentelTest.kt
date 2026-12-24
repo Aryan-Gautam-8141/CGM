@@ -546,9 +546,9 @@ class TraxSmartVentelTest {
         val plainBullTemplate = """<div class="editor-label">Agency Name</div><div class="editor-field nk-readonly">Proprietorship</div>"""
         assertEquals("Proprietorship", CgmPortalClient.extractAgencyNameFromHtml(plainBullTemplate))
 
-        // 2. checkLoginStateJs uses live CGM banner selector (Change password link)
+        // 2. checkLoginStateJs uses live CGM banner selector (case-insensitive Change password link)
         val checkJs = PortalScripts.checkLoginStateJs()
-        assertTrue(checkJs.contains("""a[title*="Change password"]"""))
+        assertTrue(checkJs.contains("""a[title*="Change password" i]"""))
         assertTrue(checkJs.contains("accountUser"))
 
         // 3. classifyAccountIdentity combinations
@@ -792,5 +792,59 @@ class TraxSmartVentelTest {
         // Ventel rejects leading-0 MSISDN (CGM portal requires ^[1-9][0-9]*$)
         val leadingZeroSim = """{"success":true,"data":{"sims":[{"status":"ACTIVE","activationStatus":"OPERATIONAL","primary":{"ICCID":"89911026066651519830","MSISDN":"0575434340011","MNO":"AIRTEL"},"fallback":{"ICCID":"89917310000000000002","MSISDN":"5752172500222","MNO":"BSNL"}}]}}"""
         assertFalse(VentelClient.parseSimLookupResponse(leadingZeroSim, "Account 1 (4G)", "", "").ok)
+    }
+
+    @Test
+    fun verifiesV370AuditHardeningRegressions() {
+        // 1. PortalScripts login check ignores ReturnUrl links & excludes generic Change/Profile labels
+        val checkJs = PortalScripts.checkLoginStateJs()
+        assertTrue(checkJs.contains("ReturnUrl"))
+        assertTrue(checkJs.contains("hasCaptchaOrLoginBtn || (!hasLoggedInMenu && hasPassword)"))
+        assertFalse(checkJs.contains("""a[title*="Change"]"""))
+        assertTrue(checkJs.contains("change\\s*password"))
+        assertTrue(checkJs.contains("my\\s*profile"))
+
+        val userJs = PortalScripts.extractAccountUserJs()
+        assertFalse(userJs.contains("""a[title*="Change"]"""))
+        assertTrue(userJs.contains("my\\s*profile"))
+
+        // 2. Fetch bridge script emits explicit error instead of silently hanging past size limit
+        val fetchJs = PortalScripts.startSameOriginFetchJs("req-99", "/DeviceMaster/ViewDeviceList", "GET", null, ajax = false)
+        assertTrue(fetchJs.contains("payload.length > 2400000"))
+        assertTrue(fetchJs.contains("Portal response exceeded bridge size limit"))
+
+        // 3. saveCookieSnapshot preserves existing cookies on empty read unless allowEmpty=true
+        CgmPortalClient.clearSessionCaches(CgmPortalClient.MODE_GPSBULL)
+        CgmPortalClient.saveCookieSnapshot(CgmPortalClient.MODE_GPSBULL, listOf("ASP.NET_SessionId=keepme"))
+        CgmPortalClient.saveCookieSnapshot(CgmPortalClient.MODE_GPSBULL, emptyList())
+        assertTrue(CgmPortalClient.getCookieSnapshotPairs(CgmPortalClient.MODE_GPSBULL).contains("ASP.NET_SessionId=keepme"))
+        CgmPortalClient.clearSessionCaches(CgmPortalClient.MODE_GPSBULL)
+
+        // 4. Agency name HTML entity decoding & double-unescaping
+        val entityAgency = """<div class="editor-label">Agency Name</div><div class="editor-field nk-readonly">Foo &amp;&nbsp;Co&#39;s</div>"""
+        assertEquals("Foo & Co's", CgmPortalClient.extractAgencyNameFromHtml(entityAgency))
+
+        // 5. Dropdown parser skips earlier empty #ModelId widget & handles &quot; inside JSON text
+        val multiWidgetHtml = """
+            <script>
+                jQuery("#ModelId").kendoDropDownList({"dataSource":[]});
+                jQuery("#ModelId").kendoDropDownList({"dataSource":[{"Text":"TSINDIA &quot;PRO&quot;","Value":"129"}]});
+            </script>
+        """.trimIndent()
+        assertEquals(mapOf("129" to "TSINDIA \"PRO\""), CgmPortalClient.extractModelOptionsFromHtml(multiWidgetHtml))
+
+        // 6. Fallback dropdown object parsing handles intermediate fields like "Selected":false
+        val fallbackObjHtml = """
+            <script>
+                jQuery("#ModelId").kendoDropDownList({dataSource:[{Text:'GPSBULL-4G',Selected:false,Value:'102'}]});
+            </script>
+        """.trimIndent()
+        assertEquals(mapOf("102" to "GPSBULL-4G"), CgmPortalClient.extractModelOptionsFromHtml(fallbackObjHtml))
+
+        // 7. TraxSmartParser stops at adjacent trailing numeric token and rejects 8991... as labeled IMEI
+        val adjacentNum = TraxSmartParser.extractImeiAndIccid(listOf("IMEI: 862567075896006 12345"))
+        assertEquals("862567075896006", adjacentNum.imei)
+        val labeledIccidAsImei = TraxSmartParser.extractImeiAndIccid(listOf("IMEI: 89911026066651519830"))
+        assertEquals("", labeledIccidAsImei.imei)
     }
 }

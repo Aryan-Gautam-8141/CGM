@@ -2,7 +2,9 @@ package com.ddr.cgmautomation.update
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import org.json.JSONObject
@@ -13,6 +15,7 @@ import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.ZipFile
 
@@ -80,6 +83,14 @@ object UpdateManager {
             if (result.status == UpdateInfo.Status.UPDATE_AVAILABLE || result.status == UpdateInfo.Status.UP_TO_DATE) {
                 return result
             }
+            if (result.httpCode == 403 && result.message.contains("rate limit", ignoreCase = true)) {
+                return UpdateInfo(
+                    status = UpdateInfo.Status.ERROR,
+                    currentVersion = currentVersion,
+                    httpCode = 403,
+                    message = result.message
+                )
+            }
             if (result.httpCode == 401 || result.httpCode == 403 || result.httpCode == 404) {
                 return UpdateInfo(
                     status = UpdateInfo.Status.MANUAL_BROWSER_NEEDED,
@@ -115,11 +126,17 @@ object UpdateManager {
         return try {
             val code = conn.responseCode
             if (code !in 200..299) {
+                val remaining = conn.getHeaderField("X-RateLimit-Remaining")?.trim().orEmpty()
+                val msg = if (code == 403 && remaining == "0") {
+                    "GitHub API rate limit reached (60/hr). Try later, add a token, or tap GitHub Releases."
+                } else {
+                    "GitHub HTTP $code"
+                }
                 return UpdateInfo(
                     status = UpdateInfo.Status.ERROR,
                     currentVersion = currentVersion,
                     httpCode = code,
-                    message = "GitHub HTTP $code"
+                    message = msg
                 )
             }
             val body = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
@@ -260,6 +277,7 @@ object UpdateManager {
                     if (totalBytes < MIN_APK_BYTES || !hasZipMagicHeader(partFile) || !hasAndroidManifestInApk(partFile)) {
                         throw IllegalStateException("Downloaded file is not a valid APK package.")
                     }
+                    verifyDownloadedApkIdentity(context, partFile)
                     if (outFile.exists() && !outFile.delete()) {
                         throw IllegalStateException("Unable to replace previous update file.")
                     }
@@ -281,6 +299,47 @@ object UpdateManager {
         } finally {
             downloadInProgress.set(false)
         }
+    }
+
+    private fun verifyDownloadedApkIdentity(context: Context, apkFile: File) {
+        val pm = context.packageManager
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            PackageManager.GET_SIGNING_CERTIFICATES
+        } else {
+            @Suppress("DEPRECATION")
+            PackageManager.GET_SIGNATURES
+        }
+        val archive = pm.getPackageArchiveInfo(apkFile.absolutePath, flags)
+            ?: throw IllegalStateException("Downloaded APK metadata could not be read.")
+        if (archive.packageName != context.packageName) {
+            throw SecurityException("Downloaded APK package mismatch (${archive.packageName}).")
+        }
+        val installed = runCatching { pm.getPackageInfo(context.packageName, flags) }.getOrNull() ?: return
+        val expectedDigests = signingCertDigests(installed)
+        val actualDigests = signingCertDigests(archive)
+        if (expectedDigests.isNotEmpty() && (actualDigests.isEmpty() || expectedDigests != actualDigests)) {
+            throw SecurityException("Downloaded APK signing certificate does not match installed app.")
+        }
+    }
+
+    private fun signingCertDigests(info: android.content.pm.PackageInfo): Set<String> {
+        val md = MessageDigest.getInstance("SHA-256")
+        val sigBytes: List<ByteArray> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val signingInfo = info.signingInfo ?: return emptySet()
+            val sigs = if (signingInfo.hasMultipleSigners()) {
+                signingInfo.apkContentsSigners
+            } else {
+                signingInfo.signingCertificateHistory
+            }
+            sigs?.map { it.toByteArray() }.orEmpty()
+        } else {
+            @Suppress("DEPRECATION")
+            info.signatures?.map { it.toByteArray() }.orEmpty()
+        }
+        return sigBytes.map { bytes ->
+            md.reset()
+            md.digest(bytes).joinToString("") { "%02x".format(it) }
+        }.toSet()
     }
 
     internal fun hasAndroidManifestInApk(file: File): Boolean = runCatching {

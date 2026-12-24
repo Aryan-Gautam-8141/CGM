@@ -122,19 +122,3 @@ object GpsBullBotMatcher {
         else -> "WhatsApp"
     }
 }
-
-object GpsBullBotBridge {
-    @Volatile
-    var isActivityVisible: Boolean = false
-
-    @Volatile
-    private var listener: ((CapturedBotBlock) -> Unit)? = null
-
-    fun setListener(callback: ((CapturedBotBlock) -> Unit)?) {
-        listener = callback
-    }
-
-    fun notifyCaptured(block: CapturedBotBlock) {
-        listener?.invoke(block)
-    }
-}

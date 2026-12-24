@@ -9,36 +9,37 @@ object PortalScripts {
     const val DEVICE_MASTER_URL = "https://vtmscgm.gujarat.gov.in/DeviceMaster/ViewDeviceList"
     const val VEHICLE_MASTER_URL = "https://vtmscgm.gujarat.gov.in/VehicleMaster/ViewVehicleMasterList"
 
-    fun checkLoginStateJs(): String = """
-        (function() {
-            var path = (window.location.pathname || '').toLowerCase();
-            var hasLoggedInMenu = !!document.querySelector('a[href*="DeviceMaster"], a[href*="VehicleMaster"], a[href*="Logout"], a[href*="LogOff"]');
-            var hasCaptchaOrLoginBtn = !!document.querySelector('#txtCaptcha, #CaptchaCode, #btnlogin, #CaptchaInputText, img[src*="Captcha"]');
-            var hasPassword = !!document.querySelector('input[type="password"]');
-            var hasLogin = !hasLoggedInMenu && (hasCaptchaOrLoginBtn || hasPassword);
-            var loggedIn = !hasLogin && (hasLoggedInMenu || path.indexOf('/dashboard') >= 0 || path.indexOf('/devicemaster/') >= 0 || path.indexOf('/vehiclemaster/') >= 0);
-            var accountUser = '';
-            if (loggedIn) {
+    private const val ACCOUNT_USER_EXTRACTOR_JS = """
                 var userSelectors = [
-                    'a[title*="Change password"]',
-                    'a[title*="password"]',
-                    'a[title*="Change"]',
+                    'a[title*="Change password" i]',
+                    'a[title*="password" i]',
                     '.nk-user-name',
                     '.user-name',
-                    '.username',
-                    'a[href*="Profile"]',
-                    'a[href*="ChangePassword"]'
+                    '.username'
                 ];
+                var badUser = /^(dashboard|masters|reports|logout|logoff|menu|change\s*password|my\s*profile|profile|settings|edit)$/i;
                 for (var i = 0; i < userSelectors.length; i++) {
                     var el = document.querySelector(userSelectors[i]);
                     if (el) {
                         var t = (el.textContent || '').replace(/\s+/g, ' ').trim();
-                        if (t && t.length <= 60 && !/^(dashboard|masters|reports|logout|logoff|menu)$/i.test(t)) {
+                        if (t && t.length <= 60 && !badUser.test(t)) {
                             accountUser = t;
                             break;
                         }
                     }
-                }
+                }"""
+
+    fun checkLoginStateJs(): String = """
+        (function() {
+            var path = (window.location.pathname || '').toLowerCase();
+            var hasLoggedInMenu = !!document.querySelector('a[href*="/DeviceMaster/"]:not([href*="ReturnUrl" i]), a[href*="/VehicleMaster/"]:not([href*="ReturnUrl" i]), a[href*="Logout"]:not([href*="ReturnUrl" i]), a[href*="LogOff"]:not([href*="ReturnUrl" i])');
+            var hasCaptchaOrLoginBtn = !!document.querySelector('#txtCaptcha, #CaptchaCode, #btnlogin, #CaptchaInputText, img[src*="Captcha"]');
+            var hasPassword = !!document.querySelector('input[type="password"]');
+            var hasLogin = hasCaptchaOrLoginBtn || (!hasLoggedInMenu && hasPassword);
+            var loggedIn = !hasLogin && (hasLoggedInMenu || path.indexOf('/dashboard') >= 0 || path.indexOf('/devicemaster/') >= 0 || path.indexOf('/vehiclemaster/') >= 0);
+            var accountUser = '';
+            if (loggedIn) {
+$ACCOUNT_USER_EXTRACTOR_JS
             }
             return JSON.stringify({
                 url: (window.location.href || '').toLowerCase(),
@@ -101,26 +102,9 @@ object PortalScripts {
     fun extractAccountUserJs(): String = """
         (function() {
             try {
-                var candidates = [
-                    'a[title*="Change password"]',
-                    'a[title*="password"]',
-                    'a[title*="Change"]',
-                    '.nk-user-name',
-                    '.user-name',
-                    '.username',
-                    'a[href*="Profile"]',
-                    'a[href*="ChangePassword"]'
-                ];
-                for (var i = 0; i < candidates.length; i++) {
-                    var el = document.querySelector(candidates[i]);
-                    if (el) {
-                        var t = (el.textContent || '').replace(/\s+/g, ' ').trim();
-                        if (t && t.length <= 60 && !/^(dashboard|masters|reports|logout|logoff|menu)$/i.test(t)) {
-                            return t;
-                        }
-                    }
-                }
-                return '';
+                var accountUser = '';
+$ACCOUNT_USER_EXTRACTOR_JS
+                return accountUser;
             } catch (e) {
                 return '';
             }
@@ -193,7 +177,7 @@ object PortalScripts {
                         .then(function(res) {
                             return res.text().then(function(txt) {
                                 if (timer) clearTimeout(timer);
-                                deliver(JSON.stringify({
+                                var payload = JSON.stringify({
                                     done: true,
                                     ok: res.ok,
                                     status: res.status,
@@ -201,7 +185,20 @@ object PortalScripts {
                                     redirected: !!res.redirected,
                                     referer: window.location.href || '',
                                     body: txt.slice(0, 1000000)
-                                }));
+                                });
+                                if (payload.length > 2400000) {
+                                    payload = JSON.stringify({
+                                        done: true,
+                                        ok: false,
+                                        status: 0,
+                                        url: res.url || '',
+                                        redirected: !!res.redirected,
+                                        referer: window.location.href || '',
+                                        body: '',
+                                        error: 'Portal response exceeded bridge size limit.'
+                                    });
+                                }
+                                deliver(payload);
                             });
                         })
                         .catch(function(err) {

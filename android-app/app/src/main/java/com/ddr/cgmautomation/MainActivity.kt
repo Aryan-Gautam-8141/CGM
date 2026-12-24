@@ -12,11 +12,9 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.net.Uri
 import android.net.http.SslError
-import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.provider.Settings
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.LayoutInflater
@@ -46,7 +44,6 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
@@ -81,10 +78,7 @@ import com.ddr.cgmautomation.parser.TraxSmartParser
 import com.ddr.cgmautomation.parser.VentelSimLookupResult
 import com.ddr.cgmautomation.scanner.QrScannerActivity
 import com.ddr.cgmautomation.scanner.TraxSmartScanner
-import com.ddr.cgmautomation.service.CapturedBotBlock
-import com.ddr.cgmautomation.service.GpsBullBotBridge
 import com.ddr.cgmautomation.service.GpsBullBotMatcher
-import com.ddr.cgmautomation.service.GpsBullNotificationListener
 import com.ddr.cgmautomation.storage.AppPrefs
 import com.ddr.cgmautomation.update.UpdateInfo
 import com.ddr.cgmautomation.update.UpdateManager
@@ -139,6 +133,7 @@ class MainActivity : AppCompatActivity() {
         @Volatile
         var detectedIdentity: PortalProfileIdentity? = null
         val probeInFlight = AtomicBoolean(false)
+        val sessionEpoch = AtomicInteger(0)
         @Volatile
         var lastKeepAliveOkMs: Long = 0L
         var lastMainFrameError: String = ""
@@ -152,8 +147,18 @@ class MainActivity : AppCompatActivity() {
     private val bullSession = PortalUiSession(AppPrefs.MODE_GPSBULL, "cgm_gpsbull")
     private val traxSession = PortalUiSession(AppPrefs.MODE_TRAXSMART, "cgm_traxsmart")
     private var uiInitialized: Boolean = false
-    private var activeWorkflowMode: String = AppPrefs.MODE_GPSBULL
+    @Volatile
+    private var displayedPortalMode: String = AppPrefs.MODE_GPSBULL
+    @Volatile
+    private var activeSlotMode: String = AppPrefs.MODE_GPSBULL
+    @Volatile
+    private var activeDeviceMode: String = AppPrefs.MODE_GPSBULL
     private var pendingResumeMode: String = AppPrefs.MODE_GPSBULL
+    private val fallbackRestoreSeq = AtomicInteger(0)
+    @Volatile
+    private var fallbackCookieSwapInFlight: Boolean = false
+    @Volatile
+    private var isActivityVisible: Boolean = false
 
     private fun normalizePortalMode(mode: String): String =
         if (mode == AppPrefs.MODE_TRAXSMART) AppPrefs.MODE_TRAXSMART else AppPrefs.MODE_GPSBULL
@@ -171,7 +176,7 @@ class MainActivity : AppCompatActivity() {
         if (multiProfileSupported) sessionFor(mode).webView else sharedFallbackWebView
 
     private val activeWebView: WebView?
-        get() = getWebViewForMode(prefs.deviceMode)
+        get() = getWebViewForMode(displayedPortalMode)
 
     private fun cookieManagerForMode(mode: String): CookieManager? {
         val norm = normalizePortalMode(mode)
@@ -243,7 +248,7 @@ class MainActivity : AppCompatActivity() {
     private inner class CgmFetchBridge {
         @JavascriptInterface
         fun onFetchResult(reqId: String?, payload: String?) {
-            if (reqId.isNullOrBlank() || payload == null || payload.length > 1_100_000) return
+            if (reqId.isNullOrBlank() || payload == null || payload.length > 2_500_000) return
             val waiter = pendingFetches.remove(reqId) ?: return
             waiter.payload = payload
             waiter.latch.countDown()
@@ -305,9 +310,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
+        private val activeActivityCount = AtomicInteger(0)
         private const val LEGACY_ALERT_CHANNEL_ID = "cgm_already_added_alerts"
         private const val ALERT_BANNER_TIMEOUT_MS = 4_000L
-        private const val REQ_POST_NOTIFICATIONS = 1001
         private const val KEEP_ALIVE_INTERVAL_MS = 3L * 60L * 1000L
         private const val KEEP_ALIVE_RESUME_THRESHOLD_MS = 90L * 1000L
         private const val MOBILE_CHROME_UA =
@@ -316,10 +321,10 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        activeActivityCount.incrementAndGet()
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
         clearLegacyAlreadyAddedNotifications()
-        requestNotificationPermissionIfNeeded()
 
         ViewCompat.setOnApplyWindowInsetsListener(binding.root) { v, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
@@ -331,7 +336,9 @@ class MainActivity : AppCompatActivity() {
 
         prefs = AppPrefs(this)
         rtoMapping = RtoMapping.fromAssets(this)
-        activeWorkflowMode = prefs.deviceMode
+        displayedPortalMode = prefs.deviceMode
+        activeSlotMode = prefs.deviceMode
+        activeDeviceMode = prefs.deviceMode
         multiProfileSupported = runCatching {
             WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
         }.getOrDefault(false)
@@ -637,6 +644,12 @@ class MainActivity : AppCompatActivity() {
                 error = formatWebFetchError("Device list rejected", wvRes) + " | HTTP fallback: ${fallback.error}"
             )
         }
+        if (isActivityClosing || wvRes.error == "Activity closing.") {
+            return com.ddr.cgmautomation.network.UnassignedDevicesResult(
+                ok = false,
+                error = "Activity closing."
+            )
+        }
         return CgmPortalClient.fetchUnassignedDevices(
             userAgent = webUserAgent,
             mode = normMode,
@@ -689,10 +702,21 @@ class MainActivity : AppCompatActivity() {
             CgmPortalClient.getCachedDepotMapOrNull(normMode)?.let {
                 return com.ddr.cgmautomation.network.DepotMapResult(ok = true, depotMap = it, fromFallback = false)
             }
+            val fastDomMap = readDepotMapFromDomBlocking(normMode)
+            if (fastDomMap.isNotEmpty()) {
+                return com.ddr.cgmautomation.network.DepotMapResult(ok = true, depotMap = fastDomMap, fromFallback = false)
+            }
         }
         val wvRes = webViewSameOriginFetch(normMode, "/VehicleMaster/ViewVehicleMasterList", "GET", null, ajax = false)
         if (wvRes.available && wvRes.status > 0) {
-            if (wvRes.status in 200..299 && !wvRes.sessionExpired) {
+            if (wvRes.sessionExpired) {
+                return com.ddr.cgmautomation.network.DepotMapResult(
+                    ok = false,
+                    sessionExpired = true,
+                    error = "WebView HTTP ${wvRes.status} -> ${wvRes.finalUrl.ifBlank { "login" }}"
+                )
+            }
+            if (wvRes.status in 200..299) {
                 val parsed = CgmPortalClient.parseDepotMapFromResponse(wvRes.body, normMode)
                 if (!parsed.fromFallback) return parsed
                 val domMap = readDepotMapFromDomBlocking(normMode)
@@ -701,13 +725,9 @@ class MainActivity : AppCompatActivity() {
                 }
                 return parsed
             }
-            if (wvRes.sessionExpired && !sessionAlreadyVerified) {
-                return com.ddr.cgmautomation.network.DepotMapResult(
-                    ok = false,
-                    sessionExpired = true,
-                    error = "WebView HTTP ${wvRes.status} -> ${wvRes.finalUrl.ifBlank { "login" }}"
-                )
-            }
+        }
+        if (isActivityClosing || wvRes.error == "Activity closing.") {
+            return com.ddr.cgmautomation.network.DepotMapResult(ok = false, error = "Activity closing.")
         }
         val domMap = readDepotMapFromDomBlocking(normMode)
         if (domMap.isNotEmpty()) {
@@ -720,9 +740,8 @@ class MainActivity : AppCompatActivity() {
             useGlobalCookieManager = useGlobalCookieManagerForMode(normMode),
             forceRefresh = forceRefresh
         )
-        if (httpRes.ok) return httpRes
-        // If GetDeviceIdList just proved the session is live, never kick the user back to login
-        // just because the HTML page fetch had a transient issue — use known depot IDs instead.
+        if (httpRes.ok || httpRes.sessionExpired) return httpRes
+        // Only fall back on non-auth transient errors when GetDeviceIdList just proved the session is live.
         if (sessionAlreadyVerified) {
             return com.ddr.cgmautomation.network.DepotMapResult(
                 ok = true,
@@ -863,12 +882,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        GpsBullBotBridge.isActivityVisible = true
-        GpsBullBotBridge.setListener { block ->
-            runUi { applyCapturedBotBlock(block) }
-        }
-        refreshBotCaptureStatus()
-        consumePendingBotBlockIfAny()
+        isActivityVisible = true
         allLiveWebViews().forEach { wv ->
             runCatching {
                 wv.onResume()
@@ -884,8 +898,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
-        GpsBullBotBridge.isActivityVisible = false
-        GpsBullBotBridge.setListener(null)
+        isActivityVisible = false
         runCatching {
             allLiveWebViews().forEach { wv -> runCatching { wv.onPause() } }
             flushAllCookieManagers()
@@ -930,14 +943,30 @@ class MainActivity : AppCompatActivity() {
             false
         }
         if (!profileOk) {
-            // OEM WebView advertised MULTI_PROFILE but failed at runtime — degrade gracefully to cookie-swap mode.
+            // OEM WebView advertised MULTI_PROFILE but failed at runtime — clean up any created profile WebView and degrade gracefully.
             multiProfileSupported = false
-            runCatching { wv.destroy() }
+            runCatching {
+                wv.stopLoading()
+                wv.destroy()
+            }
+            listOf(bullSession, traxSession).forEach { s ->
+                s.webView?.let { existing ->
+                    runCatching {
+                        existing.stopLoading()
+                        existing.removeJavascriptInterface("__cgmBridge")
+                        existing.webChromeClient = null
+                        (existing.parent as? ViewGroup)?.removeView(existing)
+                        existing.destroy()
+                    }
+                }
+                s.webView = null
+                s.cookieManager = null
+            }
             return ensureWebViewForMode(normMode, loadInitialUrl)
         }
 
         session.webView = wv
-        wv.visibility = if (normMode == prefs.deviceMode) View.VISIBLE else View.INVISIBLE
+        wv.visibility = if (normMode == displayedPortalMode) View.VISIBLE else View.INVISIBLE
         binding.webViewContainer.addView(wv)
         val initUrl = if (loadInitialUrl) PortalScripts.DASHBOARD_URL else ""
         attachWebView(wv, normMode, initUrl)
@@ -946,6 +975,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun showWebViewForMode(mode: String) {
         val normMode = normalizePortalMode(mode)
+        displayedPortalMode = normMode
         val session = sessionFor(normMode)
         if (multiProfileSupported) {
             bullSession.webView?.visibility = if (normMode == AppPrefs.MODE_GPSBULL) View.VISIBLE else View.INVISIBLE
@@ -971,6 +1001,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun captureFallbackCookies(mode: String) {
+        if (fallbackCookieSwapInFlight) return
         val cm = runCatching { CookieManager.getInstance() }.getOrNull() ?: return
         val urls = listOf(
             PortalScripts.BASE_URL,
@@ -980,61 +1011,75 @@ class MainActivity : AppCompatActivity() {
         )
         val raw = urls.map { u -> runCatching { cm.getCookie(u).orEmpty() }.getOrDefault("") }
             .filter { it.isNotBlank() }
-        CgmPortalClient.saveCookieSnapshot(mode, raw)
+        if (raw.isEmpty()) return
+        CgmPortalClient.saveCookieSnapshot(mode, raw, allowEmpty = false)
     }
 
     private fun restoreFallbackCookiesAndLoad(targetMode: String, targetUrl: String, clearFirstOnly: Boolean = false) {
         val wv = sharedFallbackWebView ?: return
+        val seq = fallbackRestoreSeq.incrementAndGet()
         val cm = runCatching { CookieManager.getInstance() }.getOrNull() ?: run {
+            fallbackCookieSwapInFlight = false
             wv.loadUrl(targetUrl)
             return
         }
         val pairs = if (clearFirstOnly) emptyList() else CgmPortalClient.getCookieSnapshotPairs(targetMode)
-        runCatching {
-            cm.removeAllCookies {
-                if (pairs.isEmpty()) {
-                    runCatching { cm.flush() }
-                    runUi {
-                        if (prefs.deviceMode == targetMode && sharedFallbackWebView === wv) {
-                            wv.loadUrl(targetUrl)
-                        }
-                    }
-                    return@removeAllCookies
+        fallbackCookieSwapInFlight = true
+        val finishSwap = { shouldLoad: Boolean ->
+            if (fallbackRestoreSeq.get() == seq) {
+                fallbackCookieSwapInFlight = false
+                if (shouldLoad && prefs.deviceMode == targetMode && sharedFallbackWebView === wv) {
+                    wv.loadUrl(targetUrl)
                 }
-                val latch = CountDownLatch(pairs.size)
-                runIo {
-                    for (pair in pairs) {
-                        val header = CgmPortalClient.formatCookieForRestore(pair)
-                        val queued = runCatching {
-                            cm.setCookie(PortalScripts.BASE_URL, header) { latch.countDown() }
-                            true
-                        }.getOrDefault(false)
-                        if (!queued) latch.countDown()
+            }
+        }
+        runCatching {
+            synchronized(CgmPortalClient.getCookieMutationLock(targetMode)) {
+                cm.removeAllCookies {
+                    if (fallbackRestoreSeq.get() != seq) return@removeAllCookies
+                    if (pairs.isEmpty()) {
+                        runCatching { cm.flush() }
+                        runUi { finishSwap(true) }
+                        return@removeAllCookies
                     }
-                    runCatching { latch.await(400L, TimeUnit.MILLISECONDS) }
-                    runCatching { cm.flush() }
-                    runUi {
-                        if (prefs.deviceMode == targetMode && sharedFallbackWebView === wv) {
-                            wv.loadUrl(targetUrl)
+                    val latch = CountDownLatch(pairs.size)
+                    runIo {
+                        for (pair in pairs) {
+                            if (fallbackRestoreSeq.get() != seq) return@runIo
+                            val header = CgmPortalClient.formatCookieForRestore(pair)
+                            val queued = runCatching {
+                                synchronized(CgmPortalClient.getCookieMutationLock(targetMode)) {
+                                    cm.setCookie(PortalScripts.BASE_URL, header) { latch.countDown() }
+                                }
+                                true
+                            }.getOrDefault(false)
+                            if (!queued) latch.countDown()
                         }
+                        runCatching { latch.await(400L, TimeUnit.MILLISECONDS) }
+                        runCatching { cm.flush() }
+                        runUi { finishSwap(true) }
                     }
                 }
             }
         }.onFailure {
-            wv.loadUrl(targetUrl)
+            runUi { finishSwap(true) }
         }
     }
 
-    private fun switchPortalSessionTo(newMode: String) {
+    private fun switchPortalSessionTo(
+        newMode: String,
+        loadSessionUrl: Boolean = true,
+        fallbackTargetUrl: String? = null
+    ) {
         val normNew = normalizePortalMode(newMode)
         val oldMode = prefs.deviceMode
         if (normNew == oldMode) {
-            ensureWebViewForMode(normNew, loadInitialUrl = true)
+            ensureWebViewForMode(normNew, loadInitialUrl = loadSessionUrl)
             showWebViewForMode(normNew)
             updateSessionBadge()
             return
         }
-        if (networkRequestInFlight || activeBatchRunning) {
+        if (networkRequestInFlight || activeBatchRunning || fallbackCookieSwapInFlight) {
             Toast.makeText(this, "Wait for current portal task to finish before switching ID.", Toast.LENGTH_SHORT).show()
             val prevBtn = if (oldMode == AppPrefs.MODE_TRAXSMART) R.id.btnModeTraxSmart else R.id.btnModeGpsBull
             if (binding.toggleDeviceMode.checkedButtonId != prevBtn) {
@@ -1042,12 +1087,16 @@ class MainActivity : AppCompatActivity() {
             }
             return
         }
+        if (pendingResumeKind != PendingResumeKind.NONE) {
+            clearPendingBatch()
+        }
 
         prefs.deviceMode = normNew
+        displayedPortalMode = normNew
         applyDeviceModeUi(normNew, resetPreview = true)
 
         if (multiProfileSupported) {
-            val wv = ensureWebViewForMode(normNew, loadInitialUrl = true)
+            val wv = ensureWebViewForMode(normNew, loadInitialUrl = loadSessionUrl)
             showWebViewForMode(normNew)
             val dates = GpsBullParser.computeInstallAndWarrantyDates()
             wv?.evaluateJavascript(
@@ -1058,9 +1107,16 @@ class MainActivity : AppCompatActivity() {
         } else {
             // Fallback for older System WebViews: snapshot outgoing cookies & restore incoming account cookies.
             captureFallbackCookies(oldMode)
+            if (!loadSessionUrl) {
+                fallbackRestoreSeq.incrementAndGet()
+                fallbackCookieSwapInFlight = false
+                showWebViewForMode(normNew)
+                updateSessionBadge()
+                return
+            }
             val targetPairs = CgmPortalClient.getCookieSnapshotPairs(normNew)
             val hasAuth = CgmPortalClient.hasSessionLikeCookie(targetPairs)
-            val targetUrl = if (hasAuth) PortalScripts.DASHBOARD_URL else PortalScripts.BASE_URL
+            val targetUrl = fallbackTargetUrl ?: if (hasAuth) PortalScripts.DASHBOARD_URL else PortalScripts.BASE_URL
             sessionFor(normNew).lastStatusText = if (hasAuth) {
                 "Restoring saved ${modeLabel(normNew)} session..."
             } else {
@@ -1074,38 +1130,33 @@ class MainActivity : AppCompatActivity() {
 
     private fun clearCookiesForModeOnly(mode: String, onDone: () -> Unit) {
         val normMode = normalizePortalMode(mode)
+        if (!multiProfileSupported) {
+            fallbackRestoreSeq.incrementAndGet()
+            fallbackCookieSwapInFlight = false
+        }
         CgmPortalClient.clearSessionCaches(normMode)
+        sessionFor(normMode).sessionEpoch.incrementAndGet()
         sessionFor(normMode).isLoggedIn = false
         sessionFor(normMode).detectedIdentity = null
         sessionFor(normMode).lastKeepAliveOkMs = 0L
         updateSessionBadge()
 
-        if (multiProfileSupported) {
-            val cm = sessionFor(normMode).cookieManager
-            if (cm != null) {
-                runCatching {
-                    cm.removeAllCookies {
-                        runCatching { cm.flush() }
-                        runUi(onDone)
-                    }
-                }.onFailure {
-                    onDone()
-                }
-            } else {
-                onDone()
-            }
+        val cm = if (multiProfileSupported) {
+            sessionFor(normMode).cookieManager
         } else if (normMode == prefs.deviceMode) {
-            val cm = runCatching { CookieManager.getInstance() }.getOrNull()
-            if (cm != null) {
-                runCatching {
+            runCatching { CookieManager.getInstance() }.getOrNull()
+        } else {
+            null
+        }
+        if (cm != null) {
+            runCatching {
+                synchronized(CgmPortalClient.getCookieMutationLock(normMode)) {
                     cm.removeAllCookies {
                         runCatching { cm.flush() }
                         runUi(onDone)
                     }
-                }.onFailure {
-                    onDone()
                 }
-            } else {
+            }.onFailure {
                 onDone()
             }
         } else {
@@ -1121,7 +1172,7 @@ class MainActivity : AppCompatActivity() {
         val boundSession = sessionFor(normBound)
         fun effectiveMode(): String = if (multiProfileSupported) normBound else prefs.deviceMode
         fun effectiveSession(): PortalUiSession = sessionFor(effectiveMode())
-        fun isDisplayed(): Boolean = !multiProfileSupported || normBound == prefs.deviceMode
+        fun isDisplayed(): Boolean = !multiProfileSupported || normBound == displayedPortalMode
 
         runCatching { wv.addJavascriptInterface(fetchBridge, "__cgmBridge") }
         val cm = if (multiProfileSupported) boundSession.cookieManager else runCatching { CookieManager.getInstance() }.getOrNull()
@@ -1228,14 +1279,16 @@ class MainActivity : AppCompatActivity() {
                     val wasLoggedIn = curSess.isLoggedIn
                     if (hasLogin) {
                         CgmPortalClient.clearSessionCaches(curMode)
+                        curSess.sessionEpoch.incrementAndGet()
                         curSess.detectedIdentity = null
                     }
                     curSess.isLoggedIn = loggedIn
                     if (loggedIn && bannerUser.isNotBlank()) {
                         val existingId = curSess.detectedIdentity
-                        val userChanged = existingId != null &&
-                            existingId.bannerUser.isNotBlank() &&
-                            !existingId.bannerUser.equals(bannerUser, ignoreCase = true)
+                        val userChanged = existingId != null && (
+                            (existingId.bannerUser.isNotBlank() && !existingId.bannerUser.equals(bannerUser, ignoreCase = true)) ||
+                                (existingId.bannerUser.isBlank() && existingId.agencyName.isNotBlank() && !existingId.agencyName.equals(bannerUser, ignoreCase = true))
+                            )
                         if (userChanged) {
                             CgmPortalClient.clearSessionCaches(curMode)
                         }
@@ -1254,51 +1307,75 @@ class MainActivity : AppCompatActivity() {
                     }
                     updateSessionBadge()
 
-                    if (loggedIn && lowerUrl.contains("/vehiclemaster/")) {
-                        view.evaluateJavascript(PortalScripts.extractDepotPairsFromDomJs()) { depotRaw ->
-                            if (!isUiAlive() || depotRaw.isNullOrBlank() || depotRaw == "null") return@evaluateJavascript
-                            val arrJson = runCatching {
-                                if (depotRaw.startsWith("\"") && depotRaw.endsWith("\"")) {
-                                    JSONObject("{\"v\":$depotRaw}").optString("v", "")
-                                } else {
-                                    depotRaw
-                                }
-                            }.getOrDefault("")
-                            if (arrJson.startsWith("[")) {
-                                CgmPortalClient.cacheDepotJsonArray(arrJson, curMode)
-                            }
-                        }
-                    }
-                    if (loggedIn && lowerUrl.contains("/devicemaster/")) {
-                        view.evaluateJavascript(PortalScripts.extractDeviceModelsFromDomJs()) { modelRaw ->
-                            if (!isUiAlive() || modelRaw.isNullOrBlank() || modelRaw == "null") return@evaluateJavascript
-                            val arrJson = runCatching {
-                                if (modelRaw.startsWith("\"") && modelRaw.endsWith("\"")) {
-                                    JSONObject("{\"v\":$modelRaw}").optString("v", "")
-                                } else {
-                                    modelRaw
-                                }
-                            }.getOrDefault("")
-                            if (arrJson.startsWith("[")) {
-                                val models = CgmPortalClient.cacheAccountModelsFromJsonArray(arrJson, accountUser = bannerUser, mode = curMode)
-                                if (models.isNotEmpty()) {
-                                    val prevId = curSess.detectedIdentity
-                                    val id = CgmPortalClient.classifyAccountIdentity(
-                                        models = models,
-                                        bannerUser = bannerUser.ifBlank { prevId?.bannerUser.orEmpty() },
-                                        agencyName = prevId?.agencyName.orEmpty(),
-                                        expectedBullUser = expectedPortalUser(AppPrefs.MODE_GPSBULL),
-                                        expectedTraxUser = expectedPortalUser(AppPrefs.MODE_TRAXSMART)
-                                    )
-                                    curSess.detectedIdentity = id
-                                    CgmPortalClient.cacheAccountModels(models, id.bannerUser, curMode, id.agencyName, id)
-                                    updateSessionBadge()
-                                }
-                            }
-                        }
-                    }
                     val navMatchesMode = synchronized(silentNavLock) {
                         silentNavLatch != null && (silentNavMode.isEmpty() || silentNavMode == curMode)
+                    }
+                    val shouldResumeAfterLogin = loggedIn && pendingResumeKind != PendingResumeKind.NONE && pendingResumeMode == curMode
+                    val willExtractDepotFromDom = loggedIn && lowerUrl.contains("/vehiclemaster/")
+                    val willExtractModelsFromDom = loggedIn && lowerUrl.contains("/devicemaster/")
+                    val shouldRunAutoDepotWarm = loggedIn && !wasLoggedIn && !navMatchesMode && !shouldResumeAfterLogin &&
+                        !networkRequestInFlight && !activeBatchRunning
+                    val shouldRunAutoProfileProbe = loggedIn && !navMatchesMode && !shouldResumeAfterLogin &&
+                        !networkRequestInFlight && !activeBatchRunning &&
+                        curSess.detectedIdentity?.availableModels.isNullOrEmpty()
+
+                    if (willExtractDepotFromDom) {
+                        view.evaluateJavascript(PortalScripts.extractDepotPairsFromDomJs()) { depotRaw ->
+                            var cachedFromDom = false
+                            if (isUiAlive() && !depotRaw.isNullOrBlank() && depotRaw != "null") {
+                                val arrJson = runCatching {
+                                    if (depotRaw.startsWith("\"") && depotRaw.endsWith("\"")) {
+                                        JSONObject("{\"v\":$depotRaw}").optString("v", "")
+                                    } else {
+                                        depotRaw
+                                    }
+                                }.getOrDefault("")
+                                if (arrJson.startsWith("[")) {
+                                    cachedFromDom = CgmPortalClient.cacheDepotJsonArray(arrJson, curMode).isNotEmpty()
+                                }
+                            }
+                            if (!cachedFromDom && shouldRunAutoDepotWarm && isUiAlive() && !networkRequestInFlight && !activeBatchRunning) {
+                                runIo { ensureDepotMapUnified(mode = curMode, sessionAlreadyVerified = true) }
+                            }
+                        }
+                    } else if (shouldRunAutoDepotWarm) {
+                        runIo { ensureDepotMapUnified(mode = curMode, sessionAlreadyVerified = true) }
+                    }
+                    if (willExtractModelsFromDom) {
+                        view.evaluateJavascript(PortalScripts.extractDeviceModelsFromDomJs()) { modelRaw ->
+                            var populated = false
+                            if (isUiAlive() && !modelRaw.isNullOrBlank() && modelRaw != "null") {
+                                val arrJson = runCatching {
+                                    if (modelRaw.startsWith("\"") && modelRaw.endsWith("\"")) {
+                                        JSONObject("{\"v\":$modelRaw}").optString("v", "")
+                                    } else {
+                                        modelRaw
+                                    }
+                                }.getOrDefault("")
+                                if (arrJson.startsWith("[")) {
+                                    val models = CgmPortalClient.cacheAccountModelsFromJsonArray(arrJson, accountUser = bannerUser, mode = curMode)
+                                    if (models.isNotEmpty()) {
+                                        val prevId = curSess.detectedIdentity
+                                        val id = CgmPortalClient.classifyAccountIdentity(
+                                            models = models,
+                                            bannerUser = bannerUser.ifBlank { prevId?.bannerUser.orEmpty() },
+                                            agencyName = prevId?.agencyName.orEmpty(),
+                                            expectedBullUser = expectedPortalUser(AppPrefs.MODE_GPSBULL),
+                                            expectedTraxUser = expectedPortalUser(AppPrefs.MODE_TRAXSMART)
+                                        )
+                                        curSess.detectedIdentity = id
+                                        CgmPortalClient.cacheAccountModels(models, id.bannerUser, curMode, id.agencyName, id)
+                                        populated = true
+                                        updateSessionBadge()
+                                    }
+                                }
+                            }
+                            if (!populated && shouldRunAutoProfileProbe && isUiAlive() && !networkRequestInFlight && !activeBatchRunning) {
+                                probeSessionProfileAsync(curMode, showToast = false)
+                            }
+                        }
+                    } else if (shouldRunAutoProfileProbe) {
+                        probeSessionProfileAsync(curMode, showToast = false)
                     }
                     if (navMatchesMode) {
                         completeSilentNav(resultUrl = url.orEmpty(), hasLogin = hasLogin, forMode = curMode)
@@ -1318,15 +1395,8 @@ class MainActivity : AppCompatActivity() {
                         if (isDisplayed()) {
                             updateBrowserStatus(curSess.lastStatusText)
                         }
-                        if (pendingResumeKind != PendingResumeKind.NONE && pendingResumeMode == curMode) {
+                        if (shouldResumeAfterLogin) {
                             resumePendingWorkflowAfterLogin()
-                        } else {
-                            if (curSess.detectedIdentity?.availableModels.isNullOrEmpty() && !networkRequestInFlight && !activeBatchRunning) {
-                                probeSessionProfileAsync(curMode, showToast = false)
-                            }
-                            if (!wasLoggedIn && !networkRequestInFlight && !activeBatchRunning) {
-                                runIo { ensureDepotMapUnified(mode = curMode, sessionAlreadyVerified = true) }
-                            }
                         }
                     } else if (hasLogin) {
                         if (pendingQuickLoginMode == curMode) {
@@ -1451,7 +1521,8 @@ class MainActivity : AppCompatActivity() {
                     if (!isUiAlive()) return@runOnUiThread
                     val curMode = effectiveMode()
                     val curSess = effectiveSession()
-                    val resumeUrl = runCatching { crashed?.url }.getOrNull().orEmpty().ifBlank { PortalScripts.DASHBOARD_URL }
+                    val rawUrl = runCatching { crashed?.url }.getOrNull().orEmpty()
+                    val resumeUrl = if (CgmPortalClient.isAllowedPortalUrl(rawUrl)) rawUrl else PortalScripts.DASHBOARD_URL
                     runCatching {
                         crashed?.stopLoading()
                         crashed?.removeJavascriptInterface("__cgmBridge")
@@ -1465,7 +1536,14 @@ class MainActivity : AppCompatActivity() {
                     } else {
                         sharedFallbackWebView = null
                     }
+                    curSess.sessionEpoch.incrementAndGet()
+                    curSess.isLoggedIn = false
+                    curSess.detectedIdentity = null
+                    curSess.lastKeepAliveOkMs = 0L
+                    curSess.lastMainFrameError = ""
+                    if (pendingQuickLoginMode == curMode) pendingQuickLoginMode = null
                     CgmPortalClient.clearSessionCaches(curMode)
+                    updateSessionBadge()
                     abortPendingFetches("Browser renderer restarted.", onlyForWebView = crashed)
                     completeSilentNav(errorMsg = "Browser renderer restarted.", forMode = curMode)
                     prefs.appendLog("BROWSER", modeLabel(curMode), "RECOVERED", "Renderer restarted (didCrash=${detail?.didCrash()})")
@@ -1606,6 +1684,9 @@ class MainActivity : AppCompatActivity() {
         binding.btnTraxClear.setOnClickListener {
             traxLookupSeq.incrementAndGet()
             traxLookupInFlight = false
+            if (pendingResumeKind != PendingResumeKind.NONE) {
+                clearPendingBatch()
+            }
             binding.etTraxImei.setText("")
             binding.etTraxIccid.setText("")
             binding.etTraxImei.error = null
@@ -1674,6 +1755,11 @@ class MainActivity : AppCompatActivity() {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
             override fun afterTextChanged(s: Editable?) {
+                if (traxLookupInFlight) {
+                    traxLookupSeq.incrementAndGet()
+                    traxLookupInFlight = false
+                    updateActionButtonsEnabled()
+                }
                 val curIccid = binding.etTraxIccid.text?.toString().orEmpty().trim().uppercase(Locale.US)
                 val curImei = binding.etTraxImei.text?.toString().orEmpty().trim()
                 val prev = lastVentelResult
@@ -1737,11 +1823,12 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnClear.setOnClickListener {
+            if (pendingResumeKind != PendingResumeKind.NONE) {
+                clearPendingBatch()
+            }
             binding.etLookupImei.setText("")
             binding.etLookupImei.error = null
             binding.etGpsBullInput.setText("")
-            prefs.clearPendingLookupImei()
-            refreshBotCaptureStatus()
         }
 
         binding.btnVehiclePaste.setOnClickListener {
@@ -1767,10 +1854,6 @@ class MainActivity : AppCompatActivity() {
             launchGpsBullBotLookup()
         }
 
-        binding.btnEnableBotCapture.setOnClickListener {
-            openNotificationListenerSettings()
-        }
-
         val refreshInputPreview = {
             if (isTraxSmartMode()) {
                 updateTraxSmartPreview()
@@ -1790,6 +1873,11 @@ class MainActivity : AppCompatActivity() {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
             override fun afterTextChanged(s: Editable?) {
+                if (traxLookupInFlight) {
+                    traxLookupSeq.incrementAndGet()
+                    traxLookupInFlight = false
+                    updateActionButtonsEnabled()
+                }
                 refreshInputPreview()
             }
         })
@@ -1807,7 +1895,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnBrowserHome.setOnClickListener {
-            val curMode = prefs.deviceMode
+            val curMode = displayedPortalMode
             if (pendingQuickLoginMode == curMode) pendingQuickLoginMode = null
             sessionFor(curMode).lastMainFrameError = ""
             activeWebView?.clearCache(false)
@@ -1815,7 +1903,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnBrowserReload.setOnClickListener {
-            val curMode = prefs.deviceMode
+            val curMode = displayedPortalMode
             val curSess = sessionFor(curMode)
             if (pendingQuickLoginMode == curMode) pendingQuickLoginMode = null
             if (curSess.lastMainFrameError.isNotEmpty() && !ipv4RelayApplied && WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
@@ -2078,10 +2166,13 @@ class MainActivity : AppCompatActivity() {
         clearPendingBatch()
         if (prefs.deviceMode != normMode) {
             val targetToggleId = if (normMode == AppPrefs.MODE_TRAXSMART) R.id.btnModeTraxSmart else R.id.btnModeGpsBull
+            // Switch without loading DASHBOARD_URL so beginFreshLoginForMode owns the navigation & cookie wipe cleanly.
+            switchPortalSessionTo(normMode, loadSessionUrl = false)
+            if (prefs.deviceMode != normMode) {
+                return
+            }
             if (binding.toggleDeviceMode.checkedButtonId != targetToggleId) {
                 binding.toggleDeviceMode.check(targetToggleId)
-            } else {
-                switchPortalSessionTo(normMode)
             }
         } else {
             ensureWebViewForMode(normMode, loadInitialUrl = true)
@@ -2091,9 +2182,9 @@ class MainActivity : AppCompatActivity() {
         val session = sessionFor(normMode)
         val expectedProfile = if (normMode == AppPrefs.MODE_TRAXSMART) DetectedPortalProfile.TRAXSMART else DetectedPortalProfile.GPSBULL
         val curId = session.detectedIdentity
-        // If this profile is already logged in AND verified as the right account, offer reuse or re-login.
-        if (session.isLoggedIn && (curId == null || curId.detectedProfile == expectedProfile)) {
-            val activeName = curId?.displayName ?: label
+        // Offer reuse ONLY when this profile is logged in AND positively verified as the expected account.
+        if (session.isLoggedIn && curId?.detectedProfile == expectedProfile) {
+            val activeName = curId.displayName
             showManagedDialog {
                 AlertDialog.Builder(this)
                     .setTitle("$activeName Already Logged In")
@@ -2718,7 +2809,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun showAccountMismatchDialog(
         message: String,
-        targetMode: String = activeWorkflowMode,
+        targetMode: String = activeSlotMode,
         offerReLogin: Boolean = true
     ) {
         val normMode = normalizePortalMode(targetMode)
@@ -2735,7 +2826,11 @@ class MainActivity : AppCompatActivity() {
             } else {
                 builder.setPositiveButton("Open Portal Browser") { _, _ ->
                     binding.bottomNav.selectedItemId = R.id.nav_browser
-                    showWebViewForMode(normMode)
+                    if (!multiProfileSupported && prefs.deviceMode != normMode) {
+                        switchPortalSessionTo(normMode, loadSessionUrl = true)
+                    } else {
+                        showWebViewForMode(normMode)
+                    }
                 }
             }
             builder.setNegativeButton("Close", null).create()
@@ -2745,7 +2840,8 @@ class MainActivity : AppCompatActivity() {
     private fun queueDevicesAndVerifyPortalSession(list: MutableList<DeviceEntry>) {
         val expectedDevice = list.first()
         val requiredMode = resolveRequiredModeForDevice(expectedDevice, prefs.deviceMode)
-        activeWorkflowMode = requiredMode
+        activeSlotMode = requiredMode
+        activeDeviceMode = requiredMode
         pendingDevices = list
         pendingResumeKind = PendingResumeKind.NONE
         activeBatchRunning = true
@@ -2763,7 +2859,47 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         ) {
-            // Check if the required slot is logged in; if not, check whether the OTHER slot holds the verified profile.
+            fun tryFreshOtherSlot(expiredLogReason: String) {
+                val other = otherMode(requiredMode)
+                if (multiProfileSupported) {
+                    networkRequestInFlight = true
+                    val otherCheck = try {
+                        fetchUnassignedDevicesUnified(other)
+                    } finally {
+                        networkRequestInFlight = false
+                    }
+                    val otherModel = if (otherCheck.ok) {
+                        networkRequestInFlight = true
+                        try {
+                            verifyPortalAccountMatchesDevice(other, expectedDevice, useCache = false)
+                        } finally {
+                            networkRequestInFlight = false
+                        }
+                    } else {
+                        null
+                    }
+                    if (otherCheck.ok && otherModel?.matches == true) {
+                        activeSlotMode = other
+                        activeDeviceMode = requiredMode
+                        sessionFor(other).lastKeepAliveOkMs = System.currentTimeMillis()
+                        runUi {
+                            setSessionLoggedIn(other, true)
+                            updateSessionBadge()
+                            updateActionButtonsEnabled()
+                            Toast.makeText(this, "Auto-switched to verified ${expectedPortalUser(requiredMode)} session!", Toast.LENGTH_SHORT).show()
+                            processNextDevice()
+                        }
+                        return
+                    }
+                }
+                runUi {
+                    prefs.appendLog("SESSION", "Precheck (${modeLabel(requiredMode)})", "EXPIRED", expiredLogReason)
+                    refreshAuditLogs()
+                    setSessionLoggedIn(requiredMode, false)
+                    promptLoginAndResume(PendingResumeKind.DEVICE_QUEUE, requiredMode)
+                }
+            }
+
             networkRequestInFlight = true
             val sessionCheck = try {
                 fetchUnassignedDevicesUnified(requiredMode)
@@ -2772,23 +2908,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             if (sessionCheck.sessionExpired) {
-                val other = otherMode(requiredMode)
-                val otherSess = sessionFor(other)
-                if (multiProfileSupported && otherSess.isLoggedIn && otherSess.detectedIdentity?.detectedProfile == (if (requiredMode == AppPrefs.MODE_TRAXSMART) DetectedPortalProfile.TRAXSMART else DetectedPortalProfile.GPSBULL)) {
-                    activeWorkflowMode = other
-                    runUi {
-                        updateActionButtonsEnabled()
-                        Toast.makeText(this, "Auto-switched to verified ${expectedPortalUser(requiredMode)} session!", Toast.LENGTH_SHORT).show()
-                        processNextDevice()
-                    }
-                    return@runIo
-                }
-                runUi {
-                    prefs.appendLog("SESSION", "Precheck (${modeLabel(requiredMode)})", "EXPIRED", sessionCheck.error)
-                    refreshAuditLogs()
-                    setSessionLoggedIn(requiredMode, false)
-                    promptLoginAndResume(PendingResumeKind.DEVICE_QUEUE, requiredMode)
-                }
+                tryFreshOtherSlot(sessionCheck.error)
                 return@runIo
             }
 
@@ -2808,9 +2928,13 @@ class MainActivity : AppCompatActivity() {
             } finally {
                 networkRequestInFlight = false
             }
+            if (modelCheck.sessionExpired) {
+                tryFreshOtherSlot(modelCheck.message)
+                return@runIo
+            }
             val routeDecision = CgmPortalClient.decideProfileRoute(
                 requiredMode = requiredMode,
-                targetSlotLoggedIn = !modelCheck.sessionExpired,
+                targetSlotLoggedIn = true,
                 targetSlotIdentity = sessionFor(requiredMode).detectedIdentity,
                 otherSlotLoggedIn = sessionFor(otherMode(requiredMode)).isLoggedIn,
                 otherSlotIdentity = sessionFor(otherMode(requiredMode)).detectedIdentity,
@@ -2820,19 +2944,6 @@ class MainActivity : AppCompatActivity() {
             runUi {
                 updateSessionBadge()
                 when {
-                    modelCheck.sessionExpired -> {
-                        prefs.appendLog("SESSION", "Profile check (${modeLabel(requiredMode)})", "EXPIRED", modelCheck.message)
-                        refreshAuditLogs()
-                        setSessionLoggedIn(requiredMode, false)
-                        promptLoginAndResume(PendingResumeKind.DEVICE_QUEUE, requiredMode)
-                    }
-                    routeDecision.kind == ProfileRouteKind.AUTO_SWITCH_TO_OTHER_SLOT -> {
-                        activeWorkflowMode = routeDecision.targetMode
-                        sessionFor(routeDecision.targetMode).lastKeepAliveOkMs = System.currentTimeMillis()
-                        updateActionButtonsEnabled()
-                        Toast.makeText(this, "Auto-switched to verified ${routeDecision.detectedName} session!", Toast.LENGTH_SHORT).show()
-                        processNextDevice()
-                    }
                     !modelCheck.matches || routeDecision.kind == ProfileRouteKind.SHOW_MISMATCH_DIALOG -> {
                         clearPendingBatch()
                         val msg = if (!modelCheck.matches && modelCheck.message.isNotBlank()) modelCheck.message else routeDecision.message
@@ -2870,7 +2981,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun promptLoginAndResume(
         kind: PendingResumeKind,
-        mode: String = activeWorkflowMode,
+        mode: String = activeSlotMode,
         forceReloadLogin: Boolean = true
     ) {
         if (!isUiAlive()) return
@@ -2880,21 +2991,25 @@ class MainActivity : AppCompatActivity() {
         pendingResumeKind = kind
         pendingResumeMode = normMode
         updateActionButtonsEnabled()
-        val wv = ensureWebViewForMode(normMode, loadInitialUrl = false)
-        val curSess = sessionFor(normMode)
-        curSess.lastStatusText = "Solve CAPTCHA & Login for ${modeLabel(normMode)} — automation resumes right after!"
-        setLastStatus("${modeLabel(normMode)} login + CAPTCHA required. Switched to Portal Browser.")
-        binding.bottomNav.selectedItemId = R.id.nav_browser
-        showWebViewForMode(normMode)
-        val cur = wv?.url.orEmpty()
-        // Load an authenticated portal route instead of "/" because "/" always shows the login form
-        // even when a valid session exists. If the session truly expired, the server redirects to "/".
         val targetCheckUrl = when (kind) {
             PendingResumeKind.VEHICLE_PREFLIGHT -> PortalScripts.VEHICLE_MASTER_URL
             else -> PortalScripts.DASHBOARD_URL
         }
-        if (forceReloadLogin || !cur.contains("vtmscgm.gujarat.gov.in")) {
-            wv?.loadUrl(targetCheckUrl)
+        val curSess = sessionFor(normMode)
+        curSess.lastStatusText = "Solve CAPTCHA & Login for ${modeLabel(normMode)} — automation resumes right after!"
+        setLastStatus("${modeLabel(normMode)} login + CAPTCHA required. Switched to Portal Browser.")
+        binding.bottomNav.selectedItemId = R.id.nav_browser
+        if (!multiProfileSupported && prefs.deviceMode != normMode) {
+            switchPortalSessionTo(normMode, loadSessionUrl = true, fallbackTargetUrl = targetCheckUrl)
+        } else {
+            val wv = ensureWebViewForMode(normMode, loadInitialUrl = false)
+            showWebViewForMode(normMode)
+            val cur = wv?.url.orEmpty()
+            // Load an authenticated portal route instead of "/" because "/" always shows the login form
+            // even when a valid session exists. If the session truly expired, the server redirects to "/".
+            if (forceReloadLogin || !cur.contains("vtmscgm.gujarat.gov.in")) {
+                wv?.loadUrl(targetCheckUrl)
+            }
         }
         Toast.makeText(this, "Enter CAPTCHA & tap Login for ${modeLabel(normMode)}. Automation resumes automatically.", Toast.LENGTH_LONG).show()
     }
@@ -2903,10 +3018,11 @@ class MainActivity : AppCompatActivity() {
         val kind = pendingResumeKind
         if (kind == PendingResumeKind.NONE) return
         val wfMode = normalizePortalMode(pendingResumeMode)
-        activeWorkflowMode = wfMode
+        activeSlotMode = wfMode
         pendingResumeKind = PendingResumeKind.NONE
         val expectedDevice = if (kind == PendingResumeKind.DEVICE_QUEUE) pendingDevices.firstOrNull() else null
-        activeBatchRunning = (kind == PendingResumeKind.DEVICE_QUEUE && expectedDevice != null)
+        activeBatchRunning = (kind == PendingResumeKind.DEVICE_QUEUE && expectedDevice != null) ||
+            (kind == PendingResumeKind.VEHICLE_PREFLIGHT && pendingDevices.isNotEmpty())
         updateActionButtonsEnabled()
 
         runIo(
@@ -2937,7 +3053,7 @@ class MainActivity : AppCompatActivity() {
                 networkRequestInFlight = true
                 try {
                     val vProbe = probePortalIdentityBlocking(wfMode, useCache = false)
-                    val reqProfile = if (wfMode == AppPrefs.MODE_TRAXSMART) DetectedPortalProfile.TRAXSMART else DetectedPortalProfile.GPSBULL
+                    val reqProfile = if (activeDeviceMode == AppPrefs.MODE_TRAXSMART) DetectedPortalProfile.TRAXSMART else DetectedPortalProfile.GPSBULL
                     when {
                         vProbe.sessionExpired -> PortalAccountModelCheck(ok = false, matches = false, sessionExpired = true, message = vProbe.error)
                         vProbe.identity == null -> PortalAccountModelCheck(ok = true, matches = false, message = "Could not verify active profile (${vProbe.error}). Nothing was submitted.")
@@ -2948,7 +3064,7 @@ class MainActivity : AppCompatActivity() {
                             agencyName = vProbe.identity.agencyName,
                             detectedProfile = vProbe.identity.detectedProfile,
                             availableModels = vProbe.identity.availableModels,
-                            message = "Logged in as ${vProbe.identity.displayName}, expected ${expectedPortalUser(wfMode)}.\n\nNothing was submitted."
+                            message = "Logged in as ${vProbe.identity.displayName}, expected ${expectedPortalUser(activeDeviceMode)}.\n\nNothing was submitted."
                         )
                         else -> PortalAccountModelCheck(ok = true, matches = true, detectedProfile = vProbe.identity.detectedProfile, availableModels = vProbe.identity.availableModels)
                     }
@@ -2996,7 +3112,7 @@ class MainActivity : AppCompatActivity() {
                         when (kind) {
                             PendingResumeKind.DEVICE_QUEUE -> processNextDevice()
                             PendingResumeKind.VEHICLE_PREFLIGHT ->
-                                runVehiclePreflight(pendingVehicleOnlyImei, pendingVehicleOnlyReg, wfMode = wfMode)
+                                runVehiclePreflight(pendingVehicleOnlyImei, pendingVehicleOnlyReg, wfMode = wfMode, deviceMode = activeDeviceMode)
                             PendingResumeKind.NONE -> Unit
                         }
                     }
@@ -3029,7 +3145,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showDeviceReviewDialog(dev: DeviceEntry) {
-        val networkLabel = if (activeWorkflowMode == AppPrefs.MODE_TRAXSMART) "SIM Network      " else "Billing Network  "
+        val networkLabel = if (activeDeviceMode == AppPrefs.MODE_TRAXSMART) "SIM Network      " else "Billing Network  "
         val msg = """
             Device Id / IMEI : ${dev.imei}
             ICCID            : ${dev.iccid}
@@ -3063,7 +3179,7 @@ class MainActivity : AppCompatActivity() {
                     handled = true
                     prefs.appendLog("DEVICE", dev.imei, "SKIPPED", "Skipped by user")
                     refreshAuditLogs()
-                    runVehiclePreflight(dev.imei, dev.vehicleReg, wfMode = activeWorkflowMode)
+                    runVehiclePreflight(dev.imei, dev.vehicleReg, wfMode = activeSlotMode, deviceMode = activeDeviceMode)
                 }
                 .setNegativeButton("Stop Batch") { _, _ ->
                     handled = true
@@ -3078,7 +3194,8 @@ class MainActivity : AppCompatActivity() {
         updateActionButtonsEnabled(forceBusy = true)
         setLastStatus("Submitting Device ${dev.imei}...")
 
-        val wfMode = activeWorkflowMode
+        val wfMode = activeSlotMode
+        val devMode = activeDeviceMode
         runIo(
             onError = { err ->
                 runUi {
@@ -3104,7 +3221,7 @@ class MainActivity : AppCompatActivity() {
                         refreshAuditLogs()
                         setLastStatus("Device ${dev.imei} added! Checking Vehicle Master...")
                         Toast.makeText(this, "Device ${dev.imei} added!", Toast.LENGTH_SHORT).show()
-                        runVehiclePreflight(dev.imei, dev.vehicleReg, afterDeviceSubmit = true, wfMode = wfMode)
+                        runVehiclePreflight(dev.imei, dev.vehicleReg, afterDeviceSubmit = true, wfMode = wfMode, deviceMode = devMode)
                     }
                     PortalSubmitResult.Status.ALREADY_EXISTS -> {
                         sessionFor(wfMode).lastKeepAliveOkMs = System.currentTimeMillis()
@@ -3115,7 +3232,7 @@ class MainActivity : AppCompatActivity() {
                             "IMEI ${dev.imei} — ${res.message}"
                         )
                         setLastStatus("Notice: Device ${dev.imei} already added. Checking Vehicle Master...")
-                        runVehiclePreflight(dev.imei, dev.vehicleReg, afterDeviceSubmit = false, wfMode = wfMode)
+                        runVehiclePreflight(dev.imei, dev.vehicleReg, afterDeviceSubmit = false, wfMode = wfMode, deviceMode = devMode)
                     }
                     PortalSubmitResult.Status.SESSION_EXPIRED -> {
                         pendingDevices.add(0, dev)
@@ -3140,10 +3257,13 @@ class MainActivity : AppCompatActivity() {
         imei: String,
         prefilledReg: String,
         afterDeviceSubmit: Boolean = false,
-        wfMode: String = prefs.deviceMode
+        wfMode: String = prefs.deviceMode,
+        deviceMode: String = activeDeviceMode
     ) {
         val normMode = normalizePortalMode(wfMode)
-        activeWorkflowMode = normMode
+        val normDeviceMode = normalizePortalMode(deviceMode)
+        activeSlotMode = normMode
+        activeDeviceMode = normDeviceMode
         val cleanImei = imei.trim()
         val cleanReg = prefilledReg.trim()
         if (!GpsBullParser.isValidImei(cleanImei)) {
@@ -3157,7 +3277,7 @@ class MainActivity : AppCompatActivity() {
                     cleanReg,
                     cleanImei,
                     rtoMapping,
-                    includeOptionalServiceType = normMode != AppPrefs.MODE_TRAXSMART
+                    includeOptionalServiceType = normDeviceMode != AppPrefs.MODE_TRAXSMART
                 )
             }
             if (precheck.isFailure) {
@@ -3295,7 +3415,7 @@ class MainActivity : AppCompatActivity() {
                 vehicleReg,
                 imei,
                 rtoMapping,
-                includeOptionalServiceType = activeWorkflowMode != AppPrefs.MODE_TRAXSMART
+                includeOptionalServiceType = activeDeviceMode != AppPrefs.MODE_TRAXSMART
             )
         }
             .getOrElse {
@@ -3307,7 +3427,7 @@ class MainActivity : AppCompatActivity() {
         val resolvedDepot = CgmPortalClient.resolveDepot(entry, depotMap)
         if (resolvedDepot == null) {
             if (allowRefreshRetry) {
-                val wfMode = activeWorkflowMode
+                val wfMode = activeSlotMode
                 updateActionButtonsEnabled(forceBusy = true)
                 setLastStatus("Refreshing live district list for ${entry.districtName} (${entry.rtoCode})...")
                 runIo(
@@ -3420,7 +3540,7 @@ class MainActivity : AppCompatActivity() {
         updateActionButtonsEnabled(forceBusy = true)
         setLastStatus("Submitting Vehicle ${entry.vehicleReg} ($depotDisplay)...")
 
-        val wfMode = activeWorkflowMode
+        val wfMode = activeSlotMode
         runIo(
             onError = { err ->
                 runUi {
@@ -3569,7 +3689,7 @@ class MainActivity : AppCompatActivity() {
                             regRaw,
                             imeiRaw,
                             rtoMapping,
-                            includeOptionalServiceType = activeWorkflowMode != AppPrefs.MODE_TRAXSMART
+                            includeOptionalServiceType = activeDeviceMode != AppPrefs.MODE_TRAXSMART
                         )
                     }.getOrElse { err ->
                         dialogBinding.etVehicleReg.error = err.message ?: "Enter valid Vehicle Reg No"
@@ -3608,9 +3728,10 @@ class MainActivity : AppCompatActivity() {
         val scheduled = runIo {
             try {
                 // Lightweight single GET per logged-in profile — keeps BOTH Bull & TraxSmart sessions alive!
-                val visible = GpsBullBotBridge.isActivityVisible
+                val visible = isActivityVisible
                 for (m in modesToPing) {
                     if (isActivityClosing || networkRequestInFlight) break
+                    val epochAtStart = sessionFor(m).sessionEpoch.get()
                     val canUseWebView = visible && (multiProfileSupported || m == prefs.deviceMode)
                     val res = if (canUseWebView) {
                         val wvRes = webViewSameOriginFetch(m, "/VehicleMaster/GetDeviceIdList", "GET", null, ajax = true, timeoutMs = 10_000L)
@@ -3640,10 +3761,14 @@ class MainActivity : AppCompatActivity() {
                             useGlobalCookieManager = useGlobalCookieManagerForMode(m)
                         )
                     }
-                    if (res.ok) {
+                    val stillCurrent = sessionFor(m).sessionEpoch.get() == epochAtStart && sessionFor(m).isLoggedIn
+                    if (stillCurrent && res.ok) {
                         sessionFor(m).lastKeepAliveOkMs = System.currentTimeMillis()
                     }
                     runUi {
+                        if (sessionFor(m).sessionEpoch.get() != epochAtStart || !sessionFor(m).isLoggedIn) {
+                            return@runUi
+                        }
                         if (res.ok) {
                             setSessionLoggedIn(m, true)
                         } else if (res.sessionExpired && canUseWebView && !networkRequestInFlight) {
@@ -3771,8 +3896,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun getAppVersionName(): String {
         return runCatching {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "3.6.2"
-        }.getOrDefault("3.6.2")
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "3.7.0"
+        }.getOrDefault("3.7.0")
     }
 
     private fun checkForUpdatesAutomatically() {
@@ -3990,14 +4115,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun requestNotificationPermissionIfNeeded() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_POST_NOTIFICATIONS)
-            }
-        }
-    }
-
     @SuppressLint("ClickableViewAccessibility")
     private fun setupSwipeToDismissAlertBanner() {
         val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
@@ -4212,17 +4329,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        prefs.setPendingLookupImei(rawImei)
-        val enabled = GpsBullNotificationListener.isAccessEnabled(this)
-        binding.tvBotCaptureStatus.setTextColor(getColor(if (enabled) R.color.cgm_primary else R.color.cgm_warning))
-        binding.tvBotCaptureStatus.text = if (enabled) {
-            "Waiting for WhatsApp Business reply ($rawImei)..."
-        } else {
-            "Opened WhatsApp Business — tap Enable for auto-capture."
-        }
-        if (!enabled) {
-            Toast.makeText(this, "Tip: Enable Notification Access for auto-capture", Toast.LENGTH_LONG).show()
-        }
+        Toast.makeText(this, "Copy the GPSBull AI reply and tap Paste here.", Toast.LENGTH_LONG).show()
 
         val uri = Uri.parse(url)
         val openedBiz = runCatching {
@@ -4236,63 +4343,6 @@ class MainActivity : AppCompatActivity() {
         if (openedStd) return
 
         openExternalUrl(url)
-    }
-
-    private fun openNotificationListenerSettings() {
-        val opened = runCatching {
-            startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-        }.isSuccess
-        if (!opened) {
-            runCatching { startActivity(Intent(Settings.ACTION_SETTINGS)) }
-        }
-    }
-
-    private fun refreshBotCaptureStatus() {
-        val enabled = GpsBullNotificationListener.isAccessEnabled(this)
-        val waitingImei = prefs.getActivePendingLookupImei()
-        binding.btnEnableBotCapture.text = if (enabled) "Settings" else "Enable"
-        if (!enabled) {
-            binding.tvBotCaptureStatus.setTextColor(getColor(R.color.cgm_warning))
-            binding.tvBotCaptureStatus.text = "WhatsApp Business auto-capture: Off — tap Enable"
-        } else if (waitingImei.isNotEmpty()) {
-            binding.tvBotCaptureStatus.setTextColor(getColor(R.color.cgm_primary))
-            binding.tvBotCaptureStatus.text = "Waiting for WhatsApp Business reply ($waitingImei)..."
-        } else {
-            binding.tvBotCaptureStatus.setTextColor(getColor(R.color.cgm_success))
-            binding.tvBotCaptureStatus.text = "Auto-capture ready (WhatsApp Business • +91 8796164767)"
-        }
-    }
-
-    private fun consumePendingBotBlockIfAny() {
-        val pending = prefs.consumePendingBotBlock() ?: return
-        val (rawBlock, imei, sourceLabel) = pending
-        applyCapturedBotBlock(
-            CapturedBotBlock(
-                rawBlock = rawBlock,
-                imei = imei,
-                iccid = "",
-                capturedAtMs = System.currentTimeMillis(),
-                sourceLabel = sourceLabel
-            )
-        )
-    }
-
-    private fun applyCapturedBotBlock(block: CapturedBotBlock) {
-        if (!isUiAlive()) return
-        // Ensure we don't re-consume the same persisted block if the listener fired while visible.
-        prefs.consumePendingBotBlock()
-        binding.etGpsBullInput.setText(block.rawBlock)
-        if (binding.etLookupImei.text?.toString().orEmpty().trim() != block.imei) {
-            binding.etLookupImei.setText(block.imei)
-        }
-        binding.tvBotCaptureStatus.setTextColor(getColor(R.color.cgm_success))
-        binding.tvBotCaptureStatus.text = "Auto-captured IMEI ${block.imei} from ${block.sourceLabel}!"
-        setLastStatus("Captured GPSBull details for IMEI ${block.imei}. Ready to submit!")
-        refreshAuditLogs()
-        if (binding.bottomNav.selectedItemId != R.id.nav_automation) {
-            binding.bottomNav.selectedItemId = R.id.nav_automation
-        }
-        Toast.makeText(this, "Captured GPSBull details for IMEI ${block.imei}!", Toast.LENGTH_SHORT).show()
     }
 
     private fun showErrorDialog(title: String, message: String) {
@@ -4336,10 +4386,12 @@ class MainActivity : AppCompatActivity() {
                             }
                         } else {
                             ipv4RelayApplied = false
+                            completeSilentNav(errorMsg = "IPv4 tunnel setup unsupported.", forMode = normMode)
                         }
                     }.onFailure { err ->
                         ipv4RelayApplied = false
                         updateBrowserStatus("IPv4 tunnel setup failed: ${err.message}")
+                        completeSilentNav(errorMsg = "IPv4 tunnel setup failed: ${err.message}", forMode = normMode)
                     }
                 }
             }.onFailure { err ->
@@ -4347,12 +4399,14 @@ class MainActivity : AppCompatActivity() {
                 runUi {
                     updateBrowserStatus("IPv4 tunnel setup failed: ${err.message}")
                 }
+                completeSilentNav(errorMsg = "IPv4 tunnel setup failed: ${err.message}", forMode = normMode)
             }
         }
     }
 
     override fun onDestroy() {
         isActivityClosing = true
+        val remainingActivities = activeActivityCount.decrementAndGet().coerceAtLeast(0)
         abortPendingFetches("Activity closing.")
         completeSilentNav(errorMsg = "Activity closing.")
         handler.removeCallbacksAndMessages(null)
@@ -4372,13 +4426,22 @@ class MainActivity : AppCompatActivity() {
         traxSession.webView = null
         traxSession.cookieManager = null
         sharedFallbackWebView = null
-        if (isFinishing) {
+        if (isFinishing && remainingActivities == 0) {
             if (ipv4RelayApplied && WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
-                runCatching {
-                    ProxyController.getInstance().clearProxyOverride(ContextCompat.getMainExecutor(this)) {}
+                val cleared = runCatching {
+                    ProxyController.getInstance().clearProxyOverride(ContextCompat.getMainExecutor(this)) {
+                        if (activeActivityCount.get() == 0) {
+                            Ipv4TunnelProxy.stop()
+                        }
+                    }
+                    true
+                }.getOrDefault(false)
+                if (!cleared) {
+                    Ipv4TunnelProxy.stop()
                 }
+            } else {
+                Ipv4TunnelProxy.stop()
             }
-            Ipv4TunnelProxy.stop()
         }
         keepAliveScheduler.shutdownNow()
         updateExecutor.shutdownNow()
