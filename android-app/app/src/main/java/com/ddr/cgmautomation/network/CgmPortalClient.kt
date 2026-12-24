@@ -1122,13 +1122,42 @@ object CgmPortalClient {
         return if (pairs.isEmpty()) emptyMap() else buildLookupMap(pairs)
     }
 
+    private fun unescapeRazorKendoTemplate(raw: String): String = raw
+        .replace("\\u0022", "\"")
+        .replace("\\u0027", "'")
+        .replace("\\u003c", "<")
+        .replace("\\u003C", "<")
+        .replace("\\u003e", ">")
+        .replace("\\u003E", ">")
+        .replace("\\\"", "\"")
+        .replace("\\/", "/")
+
     private fun extractDropdownPairsFromHtml(
         html: String,
         elementId: String,
         windowSize: Int
     ): List<Pair<String, String>> {
+        // 1. Try raw HTML/JS first (plain unescaped Kendo dropdown scripts).
+        extractDropdownPairsFromCandidate(html, elementId, windowSize).takeIf { it.isNotEmpty() }?.let { return it }
+        // 2. Retry after unescaping JSON-embedded Razor/Kendo popup templates (up to 2 escaping layers),
+        //    which use e.g. jQuery(\"\\\\\\#ModelId\").kendoDropDownList({\"dataSource\":[{\"Text\":...}]}).
+        var candidate = html
+        repeat(2) {
+            val next = unescapeRazorKendoTemplate(candidate)
+            if (next == candidate) return@repeat
+            candidate = next
+            extractDropdownPairsFromCandidate(candidate, elementId, windowSize).takeIf { it.isNotEmpty() }?.let { return it }
+        }
+        return emptyList()
+    }
+
+    private fun extractDropdownPairsFromCandidate(
+        html: String,
+        elementId: String,
+        windowSize: Int
+    ): List<Pair<String, String>> {
         val widgetRegex = Regex(
-            """["']\\?#$elementId["']\s*\)\s*\.kendoDropDownList\s*\(""",
+            """["']\\*#$elementId["']\s*\)\s*\.kendoDropDownList\s*\(""",
             RegexOption.IGNORE_CASE
         )
         val match = widgetRegex.find(html)
@@ -1138,13 +1167,17 @@ object CgmPortalClient {
             ?: html.indexOf("\\#$elementId").takeIf { it >= 0 }
             ?: return emptyList()
 
-        val sliceEnd = minOf(html.length, markerIdx + windowSize)
+        val bodyStart = (match?.range?.last?.plus(1)) ?: (markerIdx + elementId.length)
+        val maxEnd = minOf(html.length, markerIdx + windowSize)
+        val nextWidgetIdx = if (bodyStart < maxEnd) html.indexOf(".kendoDropDownList(", startIndex = bodyStart) else -1
+        val sliceEnd = if (nextWidgetIdx in bodyStart until maxEnd) nextWidgetIdx else maxEnd
         val block = html.substring(markerIdx, sliceEnd)
 
         val pairs = mutableListOf<Pair<String, String>>()
         var dsSlice = ""
-        // Try parsing Kendo dataSource JSON array directly (handle escaped quotes too)
-        val dsKeyMatch = Regex("""\\?["']dataSource\\?["']\s*:\s*\[""").find(block)
+        val dsKeyMatch = Regex(
+            """(?:["']dataSource["']|\bdataSource)\s*:\s*(?:\{\s*(?:["']data["']|\bdata)\s*:\s*)?\["""
+        ).find(block)
         if (dsKeyMatch != null) {
             val arrStart = block.indexOf('[', dsKeyMatch.range.first)
             if (arrStart >= 0) {
@@ -1169,12 +1202,8 @@ object CgmPortalClient {
 
         // Fallback regex strictly bounded to this widget's dataSource slice (never leaks into sibling dropdowns)
         if (pairs.isEmpty() && dsSlice.isNotEmpty()) {
-            val unescaped = dsSlice
-                .replace("\\u0022", "\"")
-                .replace("\\u0027", "'")
-                .replace("\\\"", "\"")
             val textFirst = Regex("""\{[^{}]*?["']Text["']\s*:\s*["']([^"']+)["']\s*,\s*["']Value["']\s*:\s*["']?([^"',\}]+)["']?[^{}]*\}""")
-            textFirst.findAll(unescaped).forEach { m ->
+            textFirst.findAll(dsSlice).forEach { m ->
                 val t = m.groupValues[1].trim()
                 val v = m.groupValues[2].trim()
                 if (t.isNotEmpty() && v.isNotEmpty() && !t.equals("null", true) && !v.equals("null", true)) {
@@ -1183,7 +1212,7 @@ object CgmPortalClient {
             }
             if (pairs.isEmpty()) {
                 val valueFirst = Regex("""\{[^{}]*?["']Value["']\s*:\s*["']?([^"',\}]+)["']?\s*,\s*["']Text["']\s*:\s*["']([^"']+)["'][^{}]*\}""")
-                valueFirst.findAll(unescaped).forEach { m ->
+                valueFirst.findAll(dsSlice).forEach { m ->
                     val v = m.groupValues[1].trim()
                     val t = m.groupValues[2].trim()
                     if (t.isNotEmpty() && v.isNotEmpty() && !t.equals("null", true) && !v.equals("null", true)) {

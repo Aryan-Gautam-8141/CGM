@@ -18,7 +18,7 @@ Automates **Masters → Device Masters (`Add device`)** and **Masters → Vehicl
 - **PC Wi-Fi Bridge (optional, Bearer-token protected):** Double-click [run_bridge.bat](run_bridge.bat) (or `npm run bridge`) — prints a per-run `Authorization: Bearer <token>` required by `/api/*`.
 
 ## Android App (`android-app/`)
-- **Prebuilt APK (`v3.6.0` — Strict fail-closed profile detection & auto-routing for Proprietorship/Sparkle; removed Add Vehicle Only):** [apk/CGM-Automation-v3.6.0.apk](apk/CGM-Automation-v3.6.0.apk)
+- **Prebuilt APK (`v3.6.1` — fixes live escaped Kendo `#ModelId` / `#DepotId` parsing causing false "device model list could not be read" block):** [apk/CGM-Automation-v3.6.1.apk](apk/CGM-Automation-v3.6.1.apk)
 - Includes a built-in `WebView` browser mode (runs directly on the phone) and a PC Wi-Fi Bridge mode (`pc_bridge.js`).
 - Build APK locally with `./gradlew assembleDebug` inside `android-app/` (outputs `app/build/outputs/apk/debug/app-debug.apk`).
 

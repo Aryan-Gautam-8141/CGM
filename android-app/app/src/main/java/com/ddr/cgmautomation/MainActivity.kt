@@ -2535,7 +2535,8 @@ class MainActivity : AppCompatActivity() {
                 return ProfileProbeResult(sessionExpired = true, error = "WebView HTTP ${wvRes.status} -> ${wvRes.finalUrl.ifBlank { "login" }}")
             }
             if (wvRes.status in 200..299) {
-                val models = CgmPortalClient.extractModelOptionsFromHtml(wvRes.body)
+                val htmlModels = CgmPortalClient.extractModelOptionsFromHtml(wvRes.body)
+                val models = htmlModels.ifEmpty { readDeviceModelsFromDomBlocking(normMode) }
                 val agency = CgmPortalClient.extractAgencyNameFromHtml(wvRes.body)
                 val identity = CgmPortalClient.classifyAccountIdentity(
                     models = models,
@@ -3670,8 +3671,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun getAppVersionName(): String {
         return runCatching {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "3.6.0"
-        }.getOrDefault("3.6.0")
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "3.6.1"
+        }.getOrDefault("3.6.1")
     }
 
     private fun checkForUpdatesAutomatically() {

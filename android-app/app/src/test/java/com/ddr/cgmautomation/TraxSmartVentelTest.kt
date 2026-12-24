@@ -667,4 +667,53 @@ class TraxSmartVentelTest {
             ).kind
         )
     }
+
+    @Test
+    fun parsesEscapedLiveKendoPopupTemplateForModelsAndDepots() {
+        // Exact markup captured from live https://vtmscgm.gujarat.gov.in/DeviceMaster/ViewDeviceList
+        val liveEscapedTraxHtml = """
+            "editable":{"mode":"popup","template":"<form action=\"/DeviceMaster/ViewDeviceList\" method=\"post\"><div class=\"editor-label\">Agency Name</div><div class=\"editor-field nk-readonly\">Sparkle</div><input id=\"ModelId\" name=\"ModelId\" type=\"text\" /><script>\tjQuery(function(){jQuery(\"\\\\\\#ModelId\").kendoDropDownList({\"dataSource\":[{\"Text\":\"TSINDIA 140\",\"Value\":\"76\"},{\"Text\":\"TSINDIA140-4G\",\"Value\":\"129\"}],\"dataTextField\":\"Text\",\"filter\":\"contains\",\"dataValueField\":\"Value\",\"optionLabel\":\"Select Model\"});});<\/script><input id=\"Type\" name=\"Type\" type=\"text\" /><script>\tjQuery(function(){jQuery(\"\\\\\\#Type\").kendoDropDownList({\"dataSource\":[{\"Text\":\"GPS\",\"Value\":\"3\"},{\"Text\":\"Pointer\",\"Value\":\"4\"}]});});<\/script></form>"}
+        """.trimIndent()
+
+        val traxModels = CgmPortalClient.extractModelOptionsFromHtml(liveEscapedTraxHtml)
+        assertEquals(mapOf("76" to "TSINDIA 140", "129" to "TSINDIA140-4G"), traxModels)
+        assertEquals("Sparkle", CgmPortalClient.extractAgencyNameFromHtml(liveEscapedTraxHtml))
+
+        val check = CgmPortalClient.evaluateAccountModelMatch(
+            expectedModelValue = "129",
+            expectedModelName = "TSINDIA140-4G",
+            availableModels = traxModels,
+            accountUser = "Sparkle",
+            agencyName = "Sparkle",
+            expectedUser = "Sparkle",
+            otherExpectedUser = "Proprietorship",
+            failClosedWhenUnknown = true
+        )
+        assertTrue(check.matches)
+
+        // Exact GPSBull escaped popup template (with sibling #Type dropdown excluded)
+        val liveEscapedBullHtml = """
+            "template":"<div class=\"editor-field nk-readonly\">Proprietorship</div><script>jQuery(\"\\\\\\#ModelId\").kendoDropDownList({\"dataSource\":[{\"Text\":\"GPSBULL-4G\",\"Value\":\"102\"}],\"dataTextField\":\"Text\",\"dataValueField\":\"Value\"});jQuery(\"\\\\\\#Type\").kendoDropDownList({\"dataSource\":[{\"Text\":\"GPS\",\"Value\":\"3\"}]});<\/script>"
+        """.trimIndent()
+        val bullModels = CgmPortalClient.extractModelOptionsFromHtml(liveEscapedBullHtml)
+        assertEquals(mapOf("102" to "GPSBULL-4G"), bullModels)
+
+        // Also verifies Unicode-escaped Kendo template (\u0022) and escaped DepotId parsing
+        val unicodeEscapedDepotHtml = """
+            "template":"<script>jQuery(\u0022\\\\\\#DepotId\u0022).kendoDropDownList({\u0022dataSource\u0022:[{\u0022Text\u0022:\u0022BHARUCH\u0022,\u0022Value\u0022:\u0022135\u0022},{\u0022Text\u0022:\u0022Other State\u0022,\u0022Value\u0022:\u002220407\u0022}],\u0022dataTextField\u0022:\u0022Text\u0022});jQuery(\u0022\\\\\\#Other\u0022).kendoDropDownList({\u0022dataSource\u0022:[{\u0022Text\u0022:\u0022LEAK\u0022,\u0022Value\u0022:\u0022999\u0022}]});</script>"
+        """.trimIndent()
+        val depots = CgmPortalClient.extractDepotMapFromHtml(unicodeEscapedDepotHtml)
+        assertEquals("135" to "BHARUCH", depots["EXACT:BHARUCH"])
+        assertEquals("20407" to "Other State", depots["EXACT:OTHER STATE"])
+        assertNull(depots["EXACT:LEAK"])
+
+        // Verifies sibling isolation when target widget has no inline array dataSource
+        val noInlineArrayHtml = """
+            <script>
+                jQuery("#ModelId").kendoDropDownList({"dataTextField":"Text","dataValueField":"Value"});
+                jQuery("#Type").kendoDropDownList({"dataSource":[{"Text":"GPS","Value":"3"}]});
+            </script>
+        """.trimIndent()
+        assertTrue(CgmPortalClient.extractModelOptionsFromHtml(noInlineArrayHtml).isEmpty())
+    }
 }
