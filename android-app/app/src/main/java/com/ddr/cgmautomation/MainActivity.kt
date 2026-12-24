@@ -15,6 +15,7 @@ import android.net.http.SslError
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.LayoutInflater
@@ -35,6 +36,7 @@ import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
+import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
@@ -78,6 +80,8 @@ import com.ddr.cgmautomation.parser.TraxSmartParser
 import com.ddr.cgmautomation.parser.VentelSimLookupResult
 import com.ddr.cgmautomation.scanner.QrScannerActivity
 import com.ddr.cgmautomation.scanner.TraxSmartScanner
+import com.ddr.cgmautomation.security.KillSwitchDecision
+import com.ddr.cgmautomation.security.KillSwitchManager
 import com.ddr.cgmautomation.service.GpsBullBotMatcher
 import com.ddr.cgmautomation.storage.AppPrefs
 import com.ddr.cgmautomation.update.UpdateInfo
@@ -159,6 +163,11 @@ class MainActivity : AppCompatActivity() {
     private var fallbackCookieSwapInFlight: Boolean = false
     @Volatile
     private var isActivityVisible: Boolean = false
+    @Volatile
+    private var killSwitchActive: Boolean = false
+    @Volatile
+    private var lastKillSwitchCheckMs: Long = 0L
+    private val killSwitchInFlight = AtomicBoolean(false)
 
     private fun normalizePortalMode(mode: String): String =
         if (mode == AppPrefs.MODE_TRAXSMART) AppPrefs.MODE_TRAXSMART else AppPrefs.MODE_GPSBULL
@@ -315,6 +324,8 @@ class MainActivity : AppCompatActivity() {
         private const val ALERT_BANNER_TIMEOUT_MS = 4_000L
         private const val KEEP_ALIVE_INTERVAL_MS = 3L * 60L * 1000L
         private const val KEEP_ALIVE_RESUME_THRESHOLD_MS = 90L * 1000L
+        private const val KILL_SWITCH_MIN_INTERVAL_MS = 60L * 1000L
+        private const val KILL_SWITCH_PERIODIC_INTERVAL_MS = 5L * 60L * 1000L
         private const val MOBILE_CHROME_UA =
             "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
     }
@@ -326,11 +337,17 @@ class MainActivity : AppCompatActivity() {
         setContentView(binding.root)
         clearLegacyAlreadyAddedNotifications()
 
-        ViewCompat.setOnApplyWindowInsetsListener(binding.root) { v, insets ->
+        ViewCompat.setOnApplyWindowInsetsListener(binding.root) { _, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
             binding.toolbar.setPadding(0, bars.top, 0, 0)
             binding.bottomNav.setPadding(0, 0, 0, bars.bottom)
-            v.setPadding(bars.left, 0, bars.right, 0)
+            binding.mainContentRoot.setPadding(bars.left, 0, bars.right, 0)
+            binding.layoutKillSwitchOverlay.setPadding(
+                bars.left + (24 * resources.displayMetrics.density).toInt(),
+                bars.top + (24 * resources.displayMetrics.density).toInt(),
+                bars.right + (24 * resources.displayMetrics.density).toInt(),
+                bars.bottom + (24 * resources.displayMetrics.density).toInt()
+            )
             insets
         }
 
@@ -346,11 +363,26 @@ class MainActivity : AppCompatActivity() {
         setupUi()
         setupBackNavigation()
         uiInitialized = true
+
+        if (prefs.killSwitchLocked) {
+            applyKillSwitchLock(
+                title = prefs.killSwitchTitle.ifBlank { KillSwitchManager.DEFAULT_DISABLED_TITLE },
+                message = prefs.killSwitchMessage.ifBlank { KillSwitchManager.DEFAULT_DISABLED_MESSAGE },
+                showUninstall = prefs.killSwitchShowUninstall,
+                performWipe = false,
+                statusText = "App is currently disabled. Checking server..."
+            )
+            startKeepAliveScheduler()
+            checkKillSwitchAsync(force = true, userInitiated = false)
+            return
+        }
+
         ensureWebViewForMode(prefs.deviceMode, loadInitialUrl = true)
         showWebViewForMode(prefs.deviceMode)
         updateSessionBadge()
         refreshAuditLogs()
         startKeepAliveScheduler()
+        checkKillSwitchAsync(force = true, userInitiated = false)
         handler.postDelayed({ checkForUpdatesAutomatically() }, 1500L)
     }
 
@@ -863,12 +895,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startKeepAliveScheduler() {
-        // Keeps BOTH logged-in portal sessions alive even while working in the other mode or WhatsApp.
+        // Keeps BOTH logged-in portal sessions alive and periodically checks the remote kill-switch.
         keepAliveScheduler.scheduleWithFixedDelay(
             {
                 runCatching {
+                    if (isActivityClosing) return@runCatching
+                    val now = System.currentTimeMillis()
+                    if (now - lastKillSwitchCheckMs >= KILL_SWITCH_PERIODIC_INTERVAL_MS) {
+                        checkKillSwitchAsync(force = false, userInitiated = false)
+                    }
+                    if (killSwitchActive || prefs.killSwitchLocked) return@runCatching
                     val anyLoggedIn = bullSession.isLoggedIn || traxSession.isLoggedIn
-                    if (isActivityClosing || !anyLoggedIn || networkRequestInFlight || keepAliveInFlight.get()) {
+                    if (!anyLoggedIn || networkRequestInFlight || keepAliveInFlight.get()) {
                         return@runCatching
                     }
                     triggerKeepAlivePing(quiet = true)
@@ -883,6 +921,8 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         isActivityVisible = true
+        checkKillSwitchAsync(force = false, userInitiated = false)
+        if (killSwitchActive || prefs.killSwitchLocked) return
         allLiveWebViews().forEach { wv ->
             runCatching {
                 wv.onResume()
@@ -1933,6 +1973,14 @@ class MainActivity : AppCompatActivity() {
             openExternalUrl(UpdateManager.GITHUB_RELEASES_WEB_URL)
         }
 
+        binding.btnKillSwitchUninstall.setOnClickListener {
+            launchAppUninstallPrompt()
+        }
+
+        binding.btnKillSwitchRetry.setOnClickListener {
+            checkKillSwitchAsync(force = true, userInitiated = true)
+        }
+
         binding.bottomNav.setOnItemSelectedListener { item ->
             showTab(item.itemId)
             true
@@ -1944,6 +1992,10 @@ class MainActivity : AppCompatActivity() {
     private fun setupBackNavigation() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
+                if (killSwitchActive || prefs.killSwitchLocked) {
+                    finish()
+                    return
+                }
                 val wv = activeWebView
                 if (binding.tabBrowser.visibility == View.VISIBLE && wv?.canGoBack() == true) {
                     wv.goBack()
@@ -2511,6 +2563,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startDeviceToVehicleWorkflow() {
+        if (killSwitchActive || prefs.killSwitchLocked) {
+            Toast.makeText(this, "App is disabled by admin.", Toast.LENGTH_LONG).show()
+            return
+        }
         val mainRegRaw = binding.etVehicleRegMain.text?.toString().orEmpty().trim()
         val normalizedMainReg = if (mainRegRaw.isNotEmpty()) {
             runCatching {
@@ -3896,12 +3952,253 @@ class MainActivity : AppCompatActivity() {
 
     private fun getAppVersionName(): String {
         return runCatching {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "3.7.0"
-        }.getOrDefault("3.7.0")
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "3.8.0"
+        }.getOrDefault("3.8.0")
+    }
+
+    private fun checkKillSwitchAsync(force: Boolean, userInitiated: Boolean) {
+        if (isActivityClosing) return
+        val now = System.currentTimeMillis()
+        if (!force && (now - lastKillSwitchCheckMs) < KILL_SWITCH_MIN_INTERVAL_MS) return
+        if (!killSwitchInFlight.compareAndSet(false, true)) return
+        lastKillSwitchCheckMs = now
+
+        if (userInitiated) {
+            runUi {
+                binding.btnKillSwitchRetry.isEnabled = false
+                binding.tvKillSwitchStatus.setTextColor(getColor(R.color.cgm_muted))
+                binding.tvKillSwitchStatus.text = "Checking remote status..."
+            }
+        }
+
+        val currentVersion = getAppVersionName()
+        val persistedLocked = prefs.killSwitchLocked
+        val persistedTitle = prefs.killSwitchTitle
+        val persistedMessage = prefs.killSwitchMessage
+        val persistedShowUninstall = prefs.killSwitchShowUninstall
+        val persistedGrace = prefs.killSwitchOfflineGraceHours
+        val lastOkMs = prefs.killSwitchLastOkMs
+
+        val scheduled = runUpdateIo {
+            try {
+                val decision = KillSwitchManager.checkRemote(
+                    currentVersion = currentVersion,
+                    persistedLocked = persistedLocked,
+                    persistedTitle = persistedTitle,
+                    persistedMessage = persistedMessage,
+                    persistedShowUninstall = persistedShowUninstall,
+                    persistedGraceHours = persistedGrace,
+                    lastOkCheckMs = lastOkMs
+                )
+                runUi {
+                    if (decision.fromServer) {
+                        prefs.killSwitchLastOkMs = System.currentTimeMillis()
+                        prefs.killSwitchOfflineGraceHours = decision.offlineGraceHours
+                    }
+                    when (decision.status) {
+                        KillSwitchDecision.Status.LOCKED -> {
+                            prefs.saveKillSwitchLockState(
+                                locked = true,
+                                title = decision.title,
+                                message = decision.message,
+                                showUninstall = decision.showUninstallButton,
+                                offlineGraceHours = decision.offlineGraceHours
+                            )
+                            val statusNote = if (decision.wipeData) {
+                                "Saved logins, tokens, cookies and logs were cleared."
+                            } else if (persistedLocked && !decision.fromServer) {
+                                "Offline — app remains disabled until admin re-enables it."
+                            } else {
+                                "App access is currently blocked."
+                            }
+                            applyKillSwitchLock(
+                                title = decision.title,
+                                message = decision.message,
+                                showUninstall = decision.showUninstallButton,
+                                performWipe = decision.wipeData,
+                                statusText = statusNote
+                            )
+                        }
+                        KillSwitchDecision.Status.OFFLINE_LOCKED -> {
+                            applyKillSwitchLock(
+                                title = decision.title,
+                                message = decision.message,
+                                showUninstall = false,
+                                performWipe = false,
+                                statusText = "No local data was deleted. Reconnect and retry."
+                            )
+                        }
+                        KillSwitchDecision.Status.ALLOWED -> {
+                            if (decision.wipeData) {
+                                performFullLocalWipe()
+                            }
+                            if (killSwitchActive || prefs.killSwitchLocked) {
+                                unlockFromKillSwitch(decision.offlineGraceHours)
+                            }
+                        }
+                    }
+                }
+            } finally {
+                killSwitchInFlight.set(false)
+                runUi {
+                    binding.btnKillSwitchRetry.isEnabled = true
+                }
+            }
+        }
+        if (!scheduled) {
+            killSwitchInFlight.set(false)
+            runUi {
+                binding.btnKillSwitchRetry.isEnabled = true
+            }
+        }
+    }
+
+    private fun applyKillSwitchLock(
+        title: String,
+        message: String,
+        showUninstall: Boolean,
+        performWipe: Boolean,
+        statusText: String
+    ) {
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        currentFocus?.let { imm?.hideSoftInputFromWindow(it.windowToken, 0) }
+        killSwitchActive = true
+        abortPendingFetches("App disabled by admin.")
+        completeSilentNav(errorMsg = "App disabled by admin.")
+        dismissActiveDialogSafely()
+        clearPendingBatch()
+
+        if (performWipe) {
+            performFullLocalWipe()
+        }
+
+        binding.mainContentRoot.visibility = View.GONE
+        binding.layoutKillSwitchOverlay.visibility = View.VISIBLE
+        binding.layoutKillSwitchOverlay.bringToFront()
+        binding.tvKillSwitchTitle.text = title.ifBlank { KillSwitchManager.DEFAULT_DISABLED_TITLE }
+        binding.tvKillSwitchMessage.text = message.ifBlank { KillSwitchManager.DEFAULT_DISABLED_MESSAGE }
+        binding.tvKillSwitchStatus.setTextColor(getColor(if (performWipe) R.color.cgm_error else R.color.cgm_muted))
+        binding.tvKillSwitchStatus.text = statusText
+        binding.btnKillSwitchUninstall.visibility = if (showUninstall) View.VISIBLE else View.GONE
+        binding.btnKillSwitchRetry.isEnabled = true
+    }
+
+    private fun unlockFromKillSwitch(offlineGraceHours: Int) {
+        killSwitchActive = false
+        prefs.saveKillSwitchLockState(
+            locked = false,
+            title = "",
+            message = "",
+            showUninstall = true,
+            offlineGraceHours = offlineGraceHours
+        )
+        binding.layoutKillSwitchOverlay.visibility = View.GONE
+        binding.mainContentRoot.visibility = View.VISIBLE
+        loadPortalLoginsIntoUi()
+        loadVentelSettingsIntoUi()
+        binding.etGithubToken.setText(prefs.githubToken)
+        binding.switchAutoSubmit.isChecked = prefs.autoSubmit
+        refreshAuditLogs()
+        ensureWebViewForMode(prefs.deviceMode, loadInitialUrl = true)
+        showWebViewForMode(prefs.deviceMode)
+        updateSessionBadge()
+        Toast.makeText(this, "App re-enabled by admin.", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun performFullLocalWipe() {
+        traxLookupSeq.incrementAndGet()
+        traxLookupInFlight = false
+        pendingQuickLoginMode = null
+        lastVentelResult = null
+
+        // Clear all UI fields so no sensitive text stays in memory or view state.
+        binding.etGpsBullInput.setText("")
+        binding.etLookupImei.setText("")
+        binding.etTraxImei.setText("")
+        binding.etTraxIccid.setText("")
+        binding.etVehicleRegMain.setText("")
+        binding.etPortalUserBull.setText("")
+        binding.etPortalPassBull.setText("")
+        binding.etPortalUserTrax.setText("")
+        binding.etPortalPassTrax.setText("")
+        binding.etVentelPhone1.setText("")
+        binding.etVentelPass1.setText("")
+        binding.etVentelPhone2.setText("")
+        binding.etVentelPass2.setText("")
+        binding.etGithubToken.setText("")
+        binding.tvAuditLogs.text = "Cleared."
+
+        // Destroy all WebViews and wipe cookies, cache, history, and WebStorage across all profiles.
+        val profileNames = listOf(bullSession.profileName, traxSession.profileName)
+        allLiveWebViews().forEach { wv ->
+            runCatching {
+                wv.stopLoading()
+                wv.clearCache(true)
+                wv.clearHistory()
+                @Suppress("DEPRECATION")
+                wv.clearFormData()
+                wv.removeJavascriptInterface("__cgmBridge")
+                wv.webChromeClient = null
+                (wv.parent as? ViewGroup)?.removeView(wv)
+                wv.removeAllViews()
+                wv.destroy()
+            }
+        }
+        listOf(bullSession, traxSession).forEach { s ->
+            s.webView = null
+            s.cookieManager = null
+            s.sessionEpoch.incrementAndGet()
+            s.isLoggedIn = false
+            s.detectedIdentity = null
+            s.lastKeepAliveOkMs = 0L
+            s.lastMainFrameError = ""
+        }
+        sharedFallbackWebView = null
+
+        runCatching { WebStorage.getInstance().deleteAllData() }
+        runCatching {
+            CookieManager.getInstance().apply {
+                removeAllCookies(null)
+                flush()
+            }
+        }
+        if (multiProfileSupported) {
+            profileNames.forEach { name ->
+                runCatching {
+                    val store = ProfileStore.getInstance()
+                    store.getProfile(name)?.let { profile ->
+                        runCatching {
+                            profile.cookieManager.removeAllCookies(null)
+                            profile.cookieManager.flush()
+                        }
+                        runCatching { profile.webStorage.deleteAllData() }
+                    }
+                    store.deleteProfile(name)
+                }
+            }
+        }
+
+        CgmPortalClient.clearSessionCaches(AppPrefs.MODE_GPSBULL)
+        CgmPortalClient.clearSessionCaches(AppPrefs.MODE_TRAXSMART)
+        prefs.wipeAllSensitiveData()
+        clearLegacyAlreadyAddedNotifications()
+    }
+
+    private fun launchAppUninstallPrompt() {
+        val opened = runCatching {
+            startActivity(KillSwitchManager.buildUninstallIntent(packageName))
+        }.isSuccess
+        if (!opened) {
+            runCatching {
+                startActivity(
+                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+                )
+            }
+        }
     }
 
     private fun checkForUpdatesAutomatically() {
-        if (hasAutoCheckedUpdate || !isUiAlive()) return
+        if (hasAutoCheckedUpdate || !isUiAlive() || killSwitchActive || prefs.killSwitchLocked) return
         hasAutoCheckedUpdate = true
         val token = prefs.githubToken
         val currentVersion = getAppVersionName()

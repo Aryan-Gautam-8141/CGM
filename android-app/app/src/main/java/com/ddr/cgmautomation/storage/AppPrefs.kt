@@ -231,6 +231,78 @@ class AppPrefs(context: Context) {
         prefs.edit().remove(KEY_AUDIT_LOGS).apply()
     }
 
+    var killSwitchLocked: Boolean
+        get() = synchronized(prefsLock) { prefs.getBoolean(KEY_KILL_LOCKED, false) }
+        set(value) = synchronized(prefsLock) { prefs.edit().putBoolean(KEY_KILL_LOCKED, value).commit() }
+
+    var killSwitchTitle: String
+        get() = synchronized(prefsLock) { prefs.getString(KEY_KILL_TITLE, "").orEmpty() }
+        set(value) = synchronized(prefsLock) { prefs.edit().putString(KEY_KILL_TITLE, value.take(80)).commit() }
+
+    var killSwitchMessage: String
+        get() = synchronized(prefsLock) { prefs.getString(KEY_KILL_MESSAGE, "").orEmpty() }
+        set(value) = synchronized(prefsLock) { prefs.edit().putString(KEY_KILL_MESSAGE, value.take(500)).commit() }
+
+    var killSwitchShowUninstall: Boolean
+        get() = synchronized(prefsLock) { prefs.getBoolean(KEY_KILL_SHOW_UNINSTALL, true) }
+        set(value) = synchronized(prefsLock) { prefs.edit().putBoolean(KEY_KILL_SHOW_UNINSTALL, value).commit() }
+
+    var killSwitchOfflineGraceHours: Int
+        get() = synchronized(prefsLock) { prefs.getInt(KEY_KILL_GRACE_HOURS, 0).coerceIn(0, 8760) }
+        set(value) = synchronized(prefsLock) { prefs.edit().putInt(KEY_KILL_GRACE_HOURS, value.coerceIn(0, 8760)).commit() }
+
+    var killSwitchLastOkMs: Long
+        get() = synchronized(prefsLock) { prefs.getLong(KEY_KILL_LAST_OK_MS, 0L) }
+        set(value) = synchronized(prefsLock) { prefs.edit().putLong(KEY_KILL_LAST_OK_MS, value).commit() }
+
+    fun saveKillSwitchLockState(
+        locked: Boolean,
+        title: String,
+        message: String,
+        showUninstall: Boolean,
+        offlineGraceHours: Int
+    ): Unit = synchronized(prefsLock) {
+        prefs.edit()
+            .putBoolean(KEY_KILL_LOCKED, locked)
+            .putString(KEY_KILL_TITLE, title.take(80))
+            .putString(KEY_KILL_MESSAGE, message.take(500))
+            .putBoolean(KEY_KILL_SHOW_UNINSTALL, showUninstall)
+            .putInt(KEY_KILL_GRACE_HOURS, offlineGraceHours.coerceIn(0, 8760))
+            .commit()
+    }
+
+    /**
+     * Erases all saved credentials, tokens, logs, and settings while preserving only the
+     * kill-switch lock metadata so reopening the app offline keeps it locked.
+     */
+    fun wipeAllSensitiveData(): Unit = synchronized(prefsLock) {
+        val keepLocked = prefs.getBoolean(KEY_KILL_LOCKED, false)
+        val keepTitle = prefs.getString(KEY_KILL_TITLE, "").orEmpty()
+        val keepMessage = prefs.getString(KEY_KILL_MESSAGE, "").orEmpty()
+        val keepUninstall = prefs.getBoolean(KEY_KILL_SHOW_UNINSTALL, true)
+        val keepGrace = prefs.getInt(KEY_KILL_GRACE_HOURS, 0)
+        val keepLastOk = prefs.getLong(KEY_KILL_LAST_OK_MS, 0L)
+
+        inMemoryToken = ""
+        secretMemoryCache.clear()
+        prefs.edit()
+            .clear()
+            .putBoolean(KEY_KILL_LOCKED, keepLocked)
+            .putString(KEY_KILL_TITLE, keepTitle)
+            .putString(KEY_KILL_MESSAGE, keepMessage)
+            .putBoolean(KEY_KILL_SHOW_UNINSTALL, keepUninstall)
+            .putInt(KEY_KILL_GRACE_HOURS, keepGrace)
+            .putLong(KEY_KILL_LAST_OK_MS, keepLastOk)
+            .commit()
+
+        runCatching {
+            val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            if (ks.containsAlias(TOKEN_KEY_ALIAS)) {
+                ks.deleteEntry(TOKEN_KEY_ALIAS)
+            }
+        }
+    }
+
     private fun getLogsArray(): JSONArray {
         val raw = prefs.getString(KEY_AUDIT_LOGS, "[]") ?: "[]"
         return runCatching { JSONArray(raw) }.getOrElse { JSONArray() }
@@ -254,5 +326,11 @@ class AppPrefs(context: Context) {
         private const val KEY_PORTAL_USER_TRAX = "portal_user_trax"
         private const val KEY_PORTAL_PASS_TRAX = "portal_pass_trax_enc"
         private const val KEY_AUDIT_LOGS = "audit_logs"
+        private const val KEY_KILL_LOCKED = "kill_switch_locked"
+        private const val KEY_KILL_TITLE = "kill_switch_title"
+        private const val KEY_KILL_MESSAGE = "kill_switch_message"
+        private const val KEY_KILL_SHOW_UNINSTALL = "kill_switch_show_uninstall"
+        private const val KEY_KILL_GRACE_HOURS = "kill_switch_offline_grace_hrs"
+        private const val KEY_KILL_LAST_OK_MS = "kill_switch_last_ok_ms"
     }
 }

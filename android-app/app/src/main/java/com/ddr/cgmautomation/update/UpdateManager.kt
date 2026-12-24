@@ -38,8 +38,8 @@ data class UpdateInfo(
 }
 
 object UpdateManager {
-    const val GITHUB_RELEASES_WEB_URL = "https://github.com/ddrchromebook-tech/CGM/releases"
-    private const val GITHUB_LATEST_API = "https://api.github.com/repos/ddrchromebook-tech/CGM/releases/latest"
+    const val GITHUB_RELEASES_WEB_URL = "https://github.com/Aryan-Gautam-8141/CGM/releases"
+    private const val GITHUB_LATEST_API = "https://api.github.com/repos/Aryan-Gautam-8141/CGM/releases/latest"
     private const val MAX_APK_BYTES = 80L * 1024L * 1024L
     private const val MIN_APK_BYTES = 1024L
     private const val MAX_REDIRECTS = 5

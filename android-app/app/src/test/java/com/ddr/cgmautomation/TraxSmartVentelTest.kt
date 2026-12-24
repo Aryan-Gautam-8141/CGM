@@ -11,6 +11,8 @@ import com.ddr.cgmautomation.parser.GpsBullParser
 import com.ddr.cgmautomation.parser.RtoMapping
 import com.ddr.cgmautomation.parser.TraxSmartParser
 import com.ddr.cgmautomation.scanner.LiveScanAccumulator
+import com.ddr.cgmautomation.security.KillSwitchDecision
+import com.ddr.cgmautomation.security.KillSwitchManager
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -846,5 +848,67 @@ class TraxSmartVentelTest {
         assertEquals("862567075896006", adjacentNum.imei)
         val labeledIccidAsImei = TraxSmartParser.extractImeiAndIccid(listOf("IMEI: 89911026066651519830"))
         assertEquals("", labeledIccidAsImei.imei)
+    }
+
+    @Test
+    fun enforcesRemoteKillSwitchPoliciesAndOfflineGrace() {
+        // 1. Trusted config URL validation
+        assertTrue(KillSwitchManager.isTrustedConfigUrl(KillSwitchManager.DEFAULT_CONFIG_URL))
+        assertFalse(KillSwitchManager.isTrustedConfigUrl("http://gist.githubusercontent.com/a/b/raw/c.json"))
+        assertFalse(KillSwitchManager.isTrustedConfigUrl("https://evil.example.com/kill.json"))
+        assertFalse(KillSwitchManager.isTrustedConfigUrl("https://user:pass@gist.githubusercontent.com/a.json"))
+        assertFalse(KillSwitchManager.isTrustedConfigUrl("https://gist.githubusercontent.com/a\\b.json"))
+
+        // 2. Strips UTF-8 BOM & allows enabled=true config
+        val okPolicy = KillSwitchManager.parsePolicyJson(
+            "\uFEFF{\"enabled\":true,\"wipeData\":false,\"minVersion\":\"3.8.0\",\"offlineGraceHours\":0}"
+        )
+        assertNotNull(okPolicy)
+        val okDec = KillSwitchManager.evaluatePolicy(okPolicy!!, "3.8.0")
+        assertEquals(KillSwitchDecision.Status.ALLOWED, okDec.status)
+        assertFalse(okDec.wipeData)
+
+        // 3. enabled=false defaults wipeData=true unless explicitly false
+        val disabledPolicy = KillSwitchManager.parsePolicyJson("""{"enabled":false,"title":"Stopped","message":"Contact admin"}""")!!
+        val disabledDec = KillSwitchManager.evaluatePolicy(disabledPolicy, "3.8.0")
+        assertEquals(KillSwitchDecision.Status.LOCKED, disabledDec.status)
+        assertTrue(disabledDec.wipeData)
+        assertEquals("Stopped", disabledDec.title)
+
+        // 4. disabled=true / revoked=true with explicit wipeData=false locks without wiping
+        val revokedNoWipe = KillSwitchManager.parsePolicyJson("""{"revoked":true,"wipeData":false}""")!!
+        val revokedDec = KillSwitchManager.evaluatePolicy(revokedNoWipe, "3.8.0")
+        assertEquals(KillSwitchDecision.Status.LOCKED, revokedDec.status)
+        assertFalse(revokedDec.wipeData)
+
+        // 5. minVersion locks without wiping credentials by default
+        val minVerPolicy = KillSwitchManager.parsePolicyJson("""{"enabled":true,"minVersion":"3.9.0"}""")!!
+        val minVerDec = KillSwitchManager.evaluatePolicy(minVerPolicy, "3.8.0")
+        assertEquals(KillSwitchDecision.Status.LOCKED, minVerDec.status)
+        assertFalse(minVerDec.wipeData)
+        assertEquals("Update Required", minVerDec.title)
+
+        // 6. expiresAt supports ISO-8601 instant & YYYY-MM-DD (end of UTC day)
+        val expPolicy = KillSwitchManager.parsePolicyJson("""{"enabled":true,"expiresAt":"2026-12-20"}""")!!
+        val afterExp = java.time.Instant.parse("2026-12-21T00:00:01Z").toEpochMilli()
+        val duringExp = java.time.Instant.parse("2026-12-20T23:59:59Z").toEpochMilli()
+        assertEquals(KillSwitchDecision.Status.ALLOWED, KillSwitchManager.evaluatePolicy(expPolicy, "3.8.0", duringExp).status)
+        assertEquals(KillSwitchDecision.Status.LOCKED, KillSwitchManager.evaluatePolicy(expPolicy, "3.8.0", afterExp).status)
+
+        // 7. Offline fallback: persisted lock stays locked; graceHours=0 allows; graceHours>0 locks without wiping
+        val now = 100L * 3_600_000L
+        assertEquals(
+            KillSwitchDecision.Status.LOCKED,
+            KillSwitchManager.evaluateOfflineFallback(true, "Locked", "Msg", true, 0, now).status
+        )
+        assertEquals(
+            KillSwitchDecision.Status.ALLOWED,
+            KillSwitchManager.evaluateOfflineFallback(false, "", "", true, 0, 1L, now).status
+        )
+        val graceLocked = KillSwitchManager.evaluateOfflineFallback(
+            false, "", "", true, offlineGraceHours = 24, lastOkCheckMs = now - (25L * 3_600_000L), nowMs = now
+        )
+        assertEquals(KillSwitchDecision.Status.OFFLINE_LOCKED, graceLocked.status)
+        assertFalse(graceLocked.wipeData)
     }
 }

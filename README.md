@@ -18,7 +18,8 @@ Automates **Masters → Device Masters (`Add device`)** and **Masters → Vehicl
 - **PC Wi-Fi Bridge (optional, Bearer-token protected):** Double-click [run_bridge.bat](run_bridge.bat) (or `npm run bridge`) — prints a per-run `Authorization: Bearer <token>` required by `/api/*`.
 
 ## Android App (`android-app/`)
-- **Prebuilt APK (`v3.7.0` — Play Protect-friendly without Notification Access, legacy launcher icons, plus full dual-session & parser audit fixes):** [apk/CGM-Automation-v3.7.0.apk](apk/CGM-Automation-v3.7.0.apk)
+- **Prebuilt APK (`v3.8.0` — Remote Kill-Switch + Local Data Wipe + Uninstall prompt, Play Protect-friendly, legacy icons, updated repo URLs to `Aryan-Gautam-8141/CGM`):** [apk/CGM-Automation-v3.8.0.apk](apk/CGM-Automation-v3.8.0.apk)
+- **Remote Kill-Switch:** On launch/resume (and periodically), the app checks the secret GitHub Gist JSON (`cgm_kill_switch.json`) with zero extra sensitive permissions. Setting `"enabled": false` (or `"disabled": true` / `"revoked": true`) locks the app, wipes all local credentials/tokens/cookies/WebStorage/logs/Keystore key, and shows an **Uninstall App** button (`ACTION_DELETE`). Offline grace lock is optional (`"offlineGraceHours": 0` by default).
 - Includes a built-in `WebView` browser mode (runs directly on the phone) and a PC Wi-Fi Bridge mode (`pc_bridge.js`).
 - Build APK locally with `./gradlew assembleDebug` inside `android-app/` (outputs `app/build/outputs/apk/debug/app-debug.apk`).
 
