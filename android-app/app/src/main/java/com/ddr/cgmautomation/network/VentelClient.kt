@@ -228,11 +228,12 @@ object VentelClient {
                 accountLabel = accountLabel,
                 error = "Unsupported Secondary operator: \"$fallbackMno\""
             )
-        if (primaryMsisdn.length !in 10..30 || fallbackMsisdn.length !in 10..30) {
+        val msisdnRegex = Regex("^[1-9][0-9]{9,29}$")
+        if (!msisdnRegex.matches(primaryMsisdn) || !msisdnRegex.matches(fallbackMsisdn)) {
             return VentelSimLookupResult(
                 ok = false,
                 accountLabel = accountLabel,
-                error = "Invalid MSISDN length in Ventel response (Primary=${primaryMsisdn.length}, Secondary=${fallbackMsisdn.length})."
+                error = "Invalid MSISDN in Ventel response (Primary len=${primaryMsisdn.length}, Secondary len=${fallbackMsisdn.length})."
             )
         }
 

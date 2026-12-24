@@ -645,18 +645,61 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    private fun readDepotMapFromDomBlocking(mode: String): Map<String, Pair<String, String>> {
+        val normMode = normalizePortalMode(mode)
+        val latch = CountDownLatch(1)
+        var arrJson = ""
+        handler.post {
+            val wv = getWebViewForMode(normMode)
+            val url = runCatching { wv?.url }.getOrNull().orEmpty().lowercase(Locale.US)
+            if (!isUiAlive() || wv == null || !url.contains("/vehiclemaster/")) {
+                latch.countDown()
+                return@post
+            }
+            runCatching {
+                wv.evaluateJavascript(PortalScripts.extractDepotPairsFromDomJs()) { raw ->
+                    arrJson = runCatching {
+                        if (!raw.isNullOrBlank() && raw != "null" && raw.startsWith("\"") && raw.endsWith("\"")) {
+                            JSONObject("{\"v\":$raw}").optString("v", "")
+                        } else {
+                            raw.orEmpty()
+                        }
+                    }.getOrDefault("")
+                    latch.countDown()
+                }
+            }.onFailure {
+                latch.countDown()
+            }
+        }
+        latch.await(1500L, TimeUnit.MILLISECONDS)
+        return if (arrJson.startsWith("[")) {
+            CgmPortalClient.cacheDepotJsonArray(arrJson, normMode)
+        } else {
+            emptyMap()
+        }
+    }
+
     private fun ensureDepotMapUnified(
         mode: String,
-        sessionAlreadyVerified: Boolean = false
+        sessionAlreadyVerified: Boolean = false,
+        forceRefresh: Boolean = false
     ): com.ddr.cgmautomation.network.DepotMapResult {
         val normMode = normalizePortalMode(mode)
-        CgmPortalClient.getCachedDepotMapOrNull(normMode)?.let {
-            return com.ddr.cgmautomation.network.DepotMapResult(ok = true, depotMap = it)
+        if (!forceRefresh) {
+            CgmPortalClient.getCachedDepotMapOrNull(normMode)?.let {
+                return com.ddr.cgmautomation.network.DepotMapResult(ok = true, depotMap = it, fromFallback = false)
+            }
         }
         val wvRes = webViewSameOriginFetch(normMode, "/VehicleMaster/ViewVehicleMasterList", "GET", null, ajax = false)
         if (wvRes.available && wvRes.status > 0) {
             if (wvRes.status in 200..299 && !wvRes.sessionExpired) {
-                return CgmPortalClient.parseDepotMapFromResponse(wvRes.body, normMode)
+                val parsed = CgmPortalClient.parseDepotMapFromResponse(wvRes.body, normMode)
+                if (!parsed.fromFallback) return parsed
+                val domMap = readDepotMapFromDomBlocking(normMode)
+                if (domMap.isNotEmpty()) {
+                    return com.ddr.cgmautomation.network.DepotMapResult(ok = true, depotMap = domMap, fromFallback = false)
+                }
+                return parsed
             }
             if (wvRes.sessionExpired && !sessionAlreadyVerified) {
                 return com.ddr.cgmautomation.network.DepotMapResult(
@@ -666,11 +709,16 @@ class MainActivity : AppCompatActivity() {
                 )
             }
         }
+        val domMap = readDepotMapFromDomBlocking(normMode)
+        if (domMap.isNotEmpty()) {
+            return com.ddr.cgmautomation.network.DepotMapResult(ok = true, depotMap = domMap, fromFallback = false)
+        }
         val httpRes = CgmPortalClient.ensureDepotMap(
             userAgent = webUserAgent,
             mode = normMode,
             cookieManager = cookieManagerForMode(normMode),
-            useGlobalCookieManager = useGlobalCookieManagerForMode(normMode)
+            useGlobalCookieManager = useGlobalCookieManagerForMode(normMode),
+            forceRefresh = forceRefresh
         )
         if (httpRes.ok) return httpRes
         // If GetDeviceIdList just proved the session is live, never kick the user back to login
@@ -678,7 +726,8 @@ class MainActivity : AppCompatActivity() {
         if (sessionAlreadyVerified) {
             return com.ddr.cgmautomation.network.DepotMapResult(
                 ok = true,
-                depotMap = CgmPortalClient.defaultKnownDepots()
+                depotMap = CgmPortalClient.defaultKnownDepots(),
+                fromFallback = true
             )
         }
         return httpRes
@@ -3217,14 +3266,16 @@ class MainActivity : AppCompatActivity() {
                         headerNote = "IMEI $cleanImei is available!\nFixed Vehicle fields & dates are auto-filled.\nEnter Vehicle Reg No:",
                         title = "Add Vehicle",
                         preloadedDeviceSrNo = deviceSrNoVal,
-                        preloadedDepotMap = depotRes.depotMap
+                        preloadedDepotMap = depotRes.depotMap,
+                        preloadedDepotFromFallback = depotRes.fromFallback
                     )
                 } else {
                     proceedWithVehicleEntry(
                         vehicleReg = pendingVehicleOnlyReg,
                         imei = cleanImei,
                         deviceSrNoVal = deviceSrNoVal,
-                        depotMap = depotRes.depotMap
+                        depotMap = depotRes.depotMap,
+                        depotFromFallback = depotRes.fromFallback
                     )
                 }
             }
@@ -3235,7 +3286,9 @@ class MainActivity : AppCompatActivity() {
         vehicleReg: String,
         imei: String,
         deviceSrNoVal: String,
-        depotMap: Map<String, Pair<String, String>>
+        depotMap: Map<String, Pair<String, String>>,
+        allowRefreshRetry: Boolean = true,
+        depotFromFallback: Boolean = false
     ) {
         val entry = runCatching {
             GpsBullParser.buildVehicleEntry(
@@ -3253,10 +3306,50 @@ class MainActivity : AppCompatActivity() {
 
         val resolvedDepot = CgmPortalClient.resolveDepot(entry, depotMap)
         if (resolvedDepot == null) {
+            if (allowRefreshRetry) {
+                val wfMode = activeWorkflowMode
+                updateActionButtonsEnabled(forceBusy = true)
+                setLastStatus("Refreshing live district list for ${entry.districtName} (${entry.rtoCode})...")
+                runIo(
+                    onError = { err ->
+                        runUi {
+                            networkRequestInFlight = false
+                            clearPendingBatch()
+                            showErrorDialog("District Refresh Failed", err.message ?: "Unable to refresh district list.")
+                        }
+                    }
+                ) {
+                    networkRequestInFlight = true
+                    val refreshed = try {
+                        ensureDepotMapUnified(wfMode, sessionAlreadyVerified = true, forceRefresh = true)
+                    } finally {
+                        networkRequestInFlight = false
+                    }
+                    runUi {
+                        updateActionButtonsEnabled()
+                        if (refreshed.ok) {
+                            proceedWithVehicleEntry(
+                                vehicleReg = vehicleReg,
+                                imei = imei,
+                                deviceSrNoVal = deviceSrNoVal,
+                                depotMap = refreshed.depotMap,
+                                allowRefreshRetry = false,
+                                depotFromFallback = refreshed.fromFallback
+                            )
+                        } else {
+                            clearPendingBatch()
+                            showErrorDialog("District List Error", refreshed.error)
+                        }
+                    }
+                }
+                return
+            }
+            val loadedCount = depotMap.keys.count { it.startsWith("EXACT:") }
+            val sourceDesc = if (depotFromFallback) "fallback ($loadedCount cached)" else "live portal ($loadedCount loaded)"
             clearPendingBatch()
             showErrorDialog(
                 "District Not Found",
-                "District '${entry.districtName}' (${entry.rtoCode}) was not found in the portal list."
+                "District '${entry.districtName}' (${entry.rtoCode}) was not found in the portal list [$sourceDesc].\n\nPlease tap Portal Browser -> Vehicle Master and retry."
             )
             return
         }
@@ -3397,7 +3490,8 @@ class MainActivity : AppCompatActivity() {
         headerNote: String,
         title: String = "Add Vehicle",
         preloadedDeviceSrNo: String? = null,
-        preloadedDepotMap: Map<String, Pair<String, String>>? = null
+        preloadedDepotMap: Map<String, Pair<String, String>>? = null,
+        preloadedDepotFromFallback: Boolean = false
     ) {
         val dialogBinding = DialogVehicleRegBinding.inflate(LayoutInflater.from(this))
         dialogBinding.tvDialogInfo.text = headerNote
@@ -3486,7 +3580,13 @@ class MainActivity : AppCompatActivity() {
                     handled = true
                     dlg.dismiss()
                     if (preloadedDeviceSrNo != null && preloadedDepotMap != null) {
-                        proceedWithVehicleEntry(validated.vehicleReg, validated.imei, preloadedDeviceSrNo, preloadedDepotMap)
+                        proceedWithVehicleEntry(
+                            validated.vehicleReg,
+                            validated.imei,
+                            preloadedDeviceSrNo,
+                            preloadedDepotMap,
+                            depotFromFallback = preloadedDepotFromFallback
+                        )
                     } else {
                         runVehiclePreflight(validated.imei, validated.vehicleReg)
                     }
@@ -3671,8 +3771,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun getAppVersionName(): String {
         return runCatching {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "3.6.1"
-        }.getOrDefault("3.6.1")
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "3.6.2"
+        }.getOrDefault("3.6.2")
     }
 
     private fun checkForUpdatesAutomatically() {

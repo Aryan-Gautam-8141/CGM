@@ -33,7 +33,8 @@ data class DepotMapResult(
     val ok: Boolean,
     val sessionExpired: Boolean = false,
     val depotMap: Map<String, Pair<String, String>> = emptyMap(),
-    val error: String = ""
+    val error: String = "",
+    val fromFallback: Boolean = false
 )
 
 data class PortalSubmitResult(
@@ -439,9 +440,10 @@ object CgmPortalClient {
         val parsed = extractDepotMapFromHtml(body)
         return if (parsed.isNotEmpty()) {
             synchronized(sessionLock) { stateFor(mode).cachedDepotMap = parsed }
-            DepotMapResult(ok = true, depotMap = parsed)
+            DepotMapResult(ok = true, depotMap = parsed, fromFallback = false)
         } else {
-            DepotMapResult(ok = true, depotMap = fallbackKnownDepots)
+            // Never poison cachedDepotMap with the partial fallback list; mark fromFallback so callers can refresh/diagnose.
+            DepotMapResult(ok = true, depotMap = fallbackKnownDepots, fromFallback = true)
         }
     }
 
@@ -577,10 +579,13 @@ object CgmPortalClient {
         userAgent: String,
         mode: String = MODE_GPSBULL,
         cookieManager: CookieManager? = null,
-        useGlobalCookieManager: Boolean = true
+        useGlobalCookieManager: Boolean = true,
+        forceRefresh: Boolean = false
     ): DepotMapResult {
-        getCachedDepotMapOrNull(mode)?.let { existing ->
-            return DepotMapResult(ok = true, depotMap = existing)
+        if (!forceRefresh) {
+            getCachedDepotMapOrNull(mode)?.let { existing ->
+                return DepotMapResult(ok = true, depotMap = existing, fromFallback = false)
+            }
         }
 
         return runCatching {
@@ -608,7 +613,7 @@ object CgmPortalClient {
             parseDepotMapFromResponse(res.body, mode)
         }.getOrElse { err ->
             if (fallbackKnownDepots.isNotEmpty()) {
-                DepotMapResult(ok = true, depotMap = fallbackKnownDepots)
+                DepotMapResult(ok = true, depotMap = fallbackKnownDepots, fromFallback = true)
             } else {
                 DepotMapResult(ok = false, error = err.message ?: "Failed to load districts")
             }
@@ -623,6 +628,26 @@ object CgmPortalClient {
         for (alias in vehicle.districtAliases) {
             val normKey = "NORM:${normalizeKey(alias)}"
             depotMap[normKey]?.let { return it }
+        }
+        // Safe Pass 3: match an unambiguous single portal option whose text starts with or contains
+        // a >= 5-char district alias as a standalone word (e.g., "VADODARA CITY" or "DISTRICT - VADODARA").
+        val uniqueEntries = LinkedHashMap<String, Pair<String, String>>()
+        for ((k, v) in depotMap) {
+            if (k.startsWith("EXACT:")) {
+                uniqueEntries[v.first] = v
+            }
+        }
+        for (alias in vehicle.districtAliases) {
+            val cleanAlias = alias.trim().uppercase(Locale.US).replace(Regex("[^A-Z0-9]+"), " ").trim()
+            if (cleanAlias.length < 5) continue
+            val wordRegex = Regex("(^| )${Regex.escape(cleanAlias)}( |$)")
+            val matches = uniqueEntries.values.filter { (_, displayText) ->
+                val cleanDisplay = displayText.trim().uppercase(Locale.US).replace(Regex("[^A-Z0-9]+"), " ").trim()
+                wordRegex.containsMatchIn(cleanDisplay)
+            }
+            if (matches.size == 1) {
+                return matches.first()
+            }
         }
         return null
     }
@@ -1129,6 +1154,9 @@ object CgmPortalClient {
         .replace("\\u003C", "<")
         .replace("\\u003e", ">")
         .replace("\\u003E", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
         .replace("\\\"", "\"")
         .replace("\\/", "/")
 
@@ -1176,7 +1204,7 @@ object CgmPortalClient {
         val pairs = mutableListOf<Pair<String, String>>()
         var dsSlice = ""
         val dsKeyMatch = Regex(
-            """(?:["']dataSource["']|\bdataSource)\s*:\s*(?:\{\s*(?:["']data["']|\bdata)\s*:\s*)?\["""
+            """(?:["']dataSource["']|\bdataSource)\s*:\s*(?:new\s+kendo\.data\.DataSource\s*\(\s*)?(?:\{\s*(?:["']data["']|\bdata)\s*:\s*)?\["""
         ).find(block)
         if (dsKeyMatch != null) {
             val arrStart = block.indexOf('[', dsKeyMatch.range.first)

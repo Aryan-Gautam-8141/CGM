@@ -716,4 +716,81 @@ class TraxSmartVentelTest {
         """.trimIndent()
         assertTrue(CgmPortalClient.extractModelOptionsFromHtml(noInlineArrayHtml).isEmpty())
     }
+
+    @Test
+    fun resolvesAll39GujaratRtoDistrictsIncludingVadodaraAndUnambiguousVariants() {
+        val rto = loadRtoMapping()
+        // Simulated live portal HTML with escaped template containing all Gujarat districts (including Vadodara)
+        val allPortalDistricts = listOf(
+            "1001" to "AHMEDABAD",
+            "1002" to "MAHESANA",
+            "1003" to "RAJKOT",
+            "1004" to "BHAVNAGAR",
+            "1005" to "SURAT",
+            "1006" to "VADODARA",
+            "1007" to "KHEDA",
+            "1008" to "BANASKANTHA",
+            "1009" to "SABARKANTHA",
+            "1010" to "JAMNAGAR",
+            "1011" to "JUNAGADH",
+            "1012" to "KACHCHH_WEST",
+            "1013" to "SURENDRANAGAR",
+            "1014" to "AMRELI",
+            "1015" to "VALSAD",
+            "1016" to "BHARUCH",
+            "1017" to "PANCHMAHAL",
+            "1018" to "GANDHINAGAR",
+            "1020" to "DAHOD",
+            "1021" to "NAVSARI",
+            "1022" to "NARMADA",
+            "1023" to "ANAND",
+            "1024" to "PATAN",
+            "1025" to "PORBANDAR",
+            "1026" to "TAPI",
+            "1030" to "THE DANGS",
+            "1031" to "ARVALLI",
+            "1032" to "GIR SOMNATH",
+            "1033" to "BOTAD",
+            "1034" to "CHHOTA UDAIPUR",
+            "1035" to "MAHISAGAR",
+            "1036" to "MORBI",
+            "1037" to "DEVBHOOMI DWARKA",
+            "1039" to "KACHCHH_EAST",
+            "20407" to "Other State"
+        )
+        val jsonItems = allPortalDistricts.joinToString(",") { (v, t) -> """{\"Text\":\"$t\",\"Value\":\"$v\"}""" }
+        val escapedHtml = """"template":"<script>jQuery(\"\\\\\\#DepotId\").kendoDropDownList({\"dataSource\":[$jsonItems]});<\/script>""""
+        val depotRes = CgmPortalClient.parseDepotMapFromResponse(escapedHtml, CgmPortalClient.MODE_GPSBULL)
+        assertTrue(depotRes.ok)
+        assertFalse(depotRes.fromFallback)
+
+        val today = LocalDate.of(2026, 12, 24)
+        for (code in 1..39) {
+            val reg = String.format("GJ%02dBT6715", code)
+            val entry = GpsBullParser.buildVehicleEntry(reg, "864000080673168", rto, today)
+            val resolved = CgmPortalClient.resolveDepot(entry, depotRes.depotMap)
+            assertNotNull("Expected district match for $reg (${entry.districtName})", resolved)
+        }
+        // Specific Vadodara checks (GJ06 & GJ29)
+        assertEquals("1006" to "VADODARA", CgmPortalClient.resolveDepot(GpsBullParser.buildVehicleEntry("GJ06BT6715", "864000080673168", rto, today), depotRes.depotMap))
+        assertEquals("1006" to "VADODARA", CgmPortalClient.resolveDepot(GpsBullParser.buildVehicleEntry("GJ29AB1234", "864000080673168", rto, today), depotRes.depotMap))
+        // Non-Gujarat -> Other State
+        assertEquals("20407" to "Other State", CgmPortalClient.resolveDepot(GpsBullParser.buildVehicleEntry("MH12AB1234", "864000080673168", rto, today), depotRes.depotMap))
+
+        // Unambiguous word-match handles extra suffix like "VADODARA (EAST)"
+        val suffixMap = CgmPortalClient.cacheDepotJsonArray("""[{"Text":"VADODARA (EAST)","Value":"777"}]""", CgmPortalClient.MODE_TRAXSMART)
+        val vadEntry = GpsBullParser.buildVehicleEntry("GJ06BT6715", "864000080673168", rto, today)
+        assertEquals("777" to "VADODARA (EAST)", CgmPortalClient.resolveDepot(vadEntry, suffixMap))
+
+        // Empty HTML falls back with fromFallback=true and does NOT cache fallback map
+        CgmPortalClient.clearSessionCaches(CgmPortalClient.MODE_TRAXSMART)
+        val fb = CgmPortalClient.parseDepotMapFromResponse("<html>no depot here</html>", CgmPortalClient.MODE_TRAXSMART)
+        assertTrue(fb.ok)
+        assertTrue(fb.fromFallback)
+        assertNull(CgmPortalClient.getCachedDepotMapOrNull(CgmPortalClient.MODE_TRAXSMART))
+
+        // Ventel rejects leading-0 MSISDN (CGM portal requires ^[1-9][0-9]*$)
+        val leadingZeroSim = """{"success":true,"data":{"sims":[{"status":"ACTIVE","activationStatus":"OPERATIONAL","primary":{"ICCID":"89911026066651519830","MSISDN":"0575434340011","MNO":"AIRTEL"},"fallback":{"ICCID":"89917310000000000002","MSISDN":"5752172500222","MNO":"BSNL"}}]}}"""
+        assertFalse(VentelClient.parseSimLookupResponse(leadingZeroSim, "Account 1 (4G)", "", "").ok)
+    }
 }
